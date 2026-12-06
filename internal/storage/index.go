@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -138,23 +139,28 @@ func (fs *FilesystemStorage) dropIndex(bucket string) {
 // The index is registered before the walk starts, so a write that commits
 // during the walk updates it, and one that committed before is seen by the
 // walk.
+//
+// A directory or metadata file that cannot be read fails the build, so that
+// the next listing builds the index again, instead of the index leaving out
+// the objects it could not read until they are written again. The error may
+// not last, such as running out of file descriptors.
 func (fs *FilesystemStorage) buildIndex(bucket string, idx *bucketIndex) {
 	objectsPath := filepath.Join(fs.basePath, "buckets", bucket, "objects")
 	err := filepath.WalkDir(objectsPath, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			if path == objectsPath {
-				return err
+			// Skip directories removed during the walk, such as a shard
+			// directory removed by the deletion of its last object
+			if path != objectsPath && os.IsNotExist(err) {
+				return nil
 			}
-			// Skip directories removed or unreadable during the walk
-			return nil
+			return err
 		}
 		if !d.IsDir() || path == objectsPath {
 			return nil
 		}
 		meta, err := readObjectMetadata(filepath.Join(path, "meta.json"))
 		if err != nil {
-			// A shard directory, or an object being written or deleted
-			return nil
+			return indexMetadataError(err)
 		}
 		idx.addFromDisk(meta)
 		return nil
@@ -173,6 +179,25 @@ func (fs *FilesystemStorage) buildIndex(bucket string, idx *bucketIndex) {
 		fs.indexMu.Unlock()
 	}
 	close(idx.built)
+}
+
+// indexMetadataError returns the error that a failure to read the metadata
+// of a directory in the objects directory fails the index build with, or
+// nil if the directory is skipped
+func indexMetadataError(err error) error {
+	// A shard directory, or an object being written or deleted
+	if errors.Is(err, ErrObjectNotFound) {
+		return nil
+	}
+	// The file could not be read
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return err
+	}
+	// The metadata cannot be decoded. That does not change on a retry, and
+	// the object cannot be read either, so it is left out rather than
+	// failing every listing of the bucket.
+	return nil
 }
 
 // prefixSuccessor returns the smallest string greater than every string

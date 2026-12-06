@@ -185,6 +185,88 @@ func TestIndexDroppedWithBucket(t *testing.T) {
 	}
 }
 
+// unreadable removes the permissions of path until the test ends, or skips
+// the test if it runs as root, which can read it anyway
+func unreadable(t *testing.T, path string) (restore func()) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root can read files without read permission")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	restore = func() { _ = os.Chmod(path, info.Mode().Perm()) }
+	t.Cleanup(restore)
+	return restore
+}
+
+// objectDir returns the directory of an object in the test bucket
+func objectDir(t *testing.T, storage *FilesystemStorage, key string) string {
+	t.Helper()
+	objPath, err := storage.keyToPath(testBucket, key)
+	if err != nil {
+		t.Fatalf("keyToPath failed: %v", err)
+	}
+	return objPath
+}
+
+// TestIndexBuildFailsOnReadError checks that a directory or metadata file
+// that cannot be read fails the index build, so that a later listing builds
+// it again and lists every object, instead of leaving out the objects that
+// could not be read
+func TestIndexBuildFailsOnReadError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path func(objPath string) string
+	}{
+		{"metadata", func(objPath string) string { return filepath.Join(objPath, "meta.json") }},
+		{"shard directory", filepath.Dir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage, cleanup := setupTestStorage(t)
+			defer cleanup()
+
+			put(t, storage, "a", "one")
+			put(t, storage, "b", "two")
+			want := listAll(t, storage, ListObjectsOptions{})
+
+			fresh := reopen(t, storage)
+			restore := unreadable(t, tc.path(objectDir(t, fresh, "b")))
+			if _, err := fresh.ListObjects(testBucket, ListObjectsOptions{}); err == nil {
+				t.Fatal("ListObjects succeeded with an unreadable " + tc.name)
+			}
+
+			restore()
+			if got := listAll(t, fresh, ListObjectsOptions{}); !slices.Equal(got, want) {
+				t.Errorf("listing after the error cleared = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestIndexBuildSkipsCorruptMetadata checks that an object whose metadata
+// cannot be decoded is left out of the index, and does not fail the listing
+// of the other objects
+func TestIndexBuildSkipsCorruptMetadata(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	put(t, storage, "a", "one")
+	put(t, storage, "b", "two")
+	want := listAll(t, storage, ListObjectsOptions{Prefix: "a"})
+
+	if err := os.WriteFile(filepath.Join(objectDir(t, storage, "b"), "meta.json"), nil, 0600); err != nil {
+		t.Fatalf("truncating metadata: %v", err)
+	}
+	if got := listAll(t, reopen(t, storage), ListObjectsOptions{}); !slices.Equal(got, want) {
+		t.Errorf("listing = %v, want %v", got, want)
+	}
+}
+
 func TestPrefixSuccessor(t *testing.T) {
 	tests := []struct {
 		prefix string
