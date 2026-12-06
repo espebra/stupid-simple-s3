@@ -305,6 +305,7 @@ func (fs *FilesystemStorage) CompleteMultipartUpload(uploadID string, parts []s3
 		LastModified:   now,
 		UserMetadata:   uploadMeta.UserMetadata,
 		ChecksumSHA256: fmt.Sprintf("%s-%d", EncodeChecksum(compositeSum), len(parts)),
+		DataFile:       newDataFile(tmpPath),
 	}
 
 	if err := writeJSONFile(metaTmpPath, objMeta); err != nil {

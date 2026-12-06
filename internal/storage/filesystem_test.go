@@ -505,6 +505,141 @@ func TestPutObjectOverwrite(t *testing.T) {
 	}
 }
 
+// readObject returns the content of an object
+func readObject(t *testing.T, storage *FilesystemStorage, key string) string {
+	t.Helper()
+	reader, _, err := storage.GetObject(testBucket, key)
+	if err != nil {
+		t.Fatalf("GetObject(%q) failed: %v", key, err)
+	}
+	defer func() { _ = reader.Close() }()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("reading %q: %v", key, err)
+	}
+	return string(data)
+}
+
+// objectDirEntries returns the names of the files in an object's directory
+func objectDirEntries(t *testing.T, storage *FilesystemStorage, key string) []string {
+	t.Helper()
+	objPath, err := storage.keyToPath(testBucket, key)
+	if err != nil {
+		t.Fatalf("keyToPath failed: %v", err)
+	}
+	entries, err := os.ReadDir(objPath)
+	if err != nil {
+		t.Fatalf("reading object directory: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// TestPutObjectOverwriteRemovesOldData checks that an overwrite leaves only
+// the new data file in the object directory
+func TestPutObjectOverwriteRemovesOldData(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	for _, content := range []string{"one", "two", "three"} {
+		if _, err := storage.PutObject(testBucket, "key", "text/plain", nil, strings.NewReader(content)); err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+	}
+	if got := readObject(t, storage, "key"); got != "three" {
+		t.Errorf("content = %q, want %q", got, "three")
+	}
+	if names := objectDirEntries(t, storage, "key"); len(names) != 2 {
+		t.Errorf("object directory holds %v, want meta.json and one data file", names)
+	}
+}
+
+// TestFailedOverwriteKeepsObject checks that when the metadata of an
+// overwrite cannot be put in place, the object it was replacing is left
+// intact
+func TestFailedOverwriteKeepsObject(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	if _, err := storage.PutObject(testBucket, "key", "text/plain", nil, strings.NewReader("old")); err != nil {
+		t.Fatalf("PutObject failed: %v", err)
+	}
+	before := objectDirEntries(t, storage, "key")
+
+	objPath, err := storage.keyToPath(testBucket, "key")
+	if err != nil {
+		t.Fatalf("keyToPath failed: %v", err)
+	}
+	tmpFile, tmpPath, metaTmpPath, err := storage.createTempFiles(testBucket)
+	if err != nil {
+		t.Fatalf("createTempFiles failed: %v", err)
+	}
+	if _, err := tmpFile.WriteString("new"); err != nil {
+		t.Fatalf("writing temp file: %v", err)
+	}
+	_ = tmpFile.Close()
+	// The metadata temp file is never written, so renaming it fails
+	meta := &s3.ObjectMetadata{Key: "key", Size: 3, DataFile: newDataFile(tmpPath)}
+	if err := storage.commitObject(testBucket, objPath, tmpPath, metaTmpPath, meta, nil); err == nil {
+		t.Fatal("commitObject succeeded without a metadata file")
+	}
+
+	if got := readObject(t, storage, "key"); got != "old" {
+		t.Errorf("content = %q, want %q", got, "old")
+	}
+	if after := objectDirEntries(t, storage, "key"); !slices.Equal(after, before) {
+		t.Errorf("object directory holds %v, want %v", after, before)
+	}
+}
+
+// TestLegacyDataFile checks that objects stored before data files were
+// named per write, with their data in "data", can be read, overwritten and
+// deleted
+func TestLegacyDataFile(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	objPath, err := storage.keyToPath(testBucket, "key")
+	if err != nil {
+		t.Fatalf("keyToPath failed: %v", err)
+	}
+	if err := createObjectDir(objPath); err != nil {
+		t.Fatalf("createObjectDir failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(objPath, "data"), []byte("legacy"), 0600); err != nil {
+		t.Fatalf("writing data: %v", err)
+	}
+	meta := &s3.ObjectMetadata{Key: "key", Size: 6, ContentType: "text/plain", LastModified: time.Now().UTC()}
+	if err := writeJSONFile(filepath.Join(objPath, "meta.json"), meta); err != nil {
+		t.Fatalf("writing meta.json: %v", err)
+	}
+
+	if got := readObject(t, storage, "key"); got != "legacy" {
+		t.Errorf("content = %q, want %q", got, "legacy")
+	}
+
+	if _, err := storage.PutObject(testBucket, "key", "text/plain", nil, strings.NewReader("new")); err != nil {
+		t.Fatalf("PutObject failed: %v", err)
+	}
+	if got := readObject(t, storage, "key"); got != "new" {
+		t.Errorf("content = %q, want %q", got, "new")
+	}
+	names := objectDirEntries(t, storage, "key")
+	if len(names) != 2 || slices.Contains(names, "data") {
+		t.Errorf("object directory holds %v, want meta.json and the new data file", names)
+	}
+
+	if err := storage.DeleteObject(testBucket, "key"); err != nil {
+		t.Fatalf("DeleteObject failed: %v", err)
+	}
+	if _, err := os.Stat(objPath); !os.IsNotExist(err) {
+		t.Errorf("object directory still exists after delete: %v", err)
+	}
+}
+
 func TestKeyWithSpecialCharacters(t *testing.T) {
 	storage, cleanup := setupTestStorage(t)
 	defer cleanup()
