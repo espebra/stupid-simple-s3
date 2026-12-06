@@ -1029,6 +1029,14 @@ func (h *Handlers) UploadPart(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// maxCompleteBodySize limits the size of a CompleteMultipartUpload request
+// body, which is read into memory. It must fit 10,000 parts, the most an
+// upload can have. With this service's ETags, a part takes about 130 bytes
+// in the compact format, and up to about 300 when the client escapes the
+// quotes of the ETags, adds checksums and indents the XML. 4 MiB leaves
+// over 400 bytes per part.
+const maxCompleteBodySize = 4 << 20
+
 // CompleteMultipartUpload handles POST /{bucket}/{key}?uploadId=X
 func (h *Handlers) CompleteMultipartUpload(w http.ResponseWriter, r *http.Request) {
 	bucket := r.PathValue("bucket")
@@ -1060,11 +1068,8 @@ func (h *Handlers) CompleteMultipartUpload(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Parse request body with size limit to prevent XML bomb attacks
-	// Limit to 1MB which is more than enough for 10,000 parts
-	const maxXMLBodySize = 1 * 1024 * 1024
 	var completeReq s3.CompleteMultipartUpload
-	if err := readXMLBody(r, maxXMLBodySize, &completeReq); err != nil {
+	if err := readXMLBody(r, maxCompleteBodySize, &completeReq); err != nil {
 		writeXMLBodyError(w, err)
 		return
 	}
