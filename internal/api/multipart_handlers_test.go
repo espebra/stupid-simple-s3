@@ -222,6 +222,37 @@ func TestUploadPartErrors(t *testing.T) {
 // TestMalformedChunkIsClientError tests that an aws-chunked body that does
 // not follow the encoding is answered with 400 InvalidRequest, not 500, by
 // both UploadPart and PutObject
+// TestUploadPartCopyRejected checks that an UploadPartCopy request, which
+// is not supported, is rejected without touching the part it names. Its
+// request has no body, so storing it would replace the part with an empty
+// one.
+func TestUploadPartCopyRejected(t *testing.T) {
+	handlers, store, cleanup := setupTestHandlers(t)
+	defer cleanup()
+
+	const key = "part-copy.bin"
+	uploadID := mpNewUpload(t, store, key)
+	etag := mpUploadPart(t, store, uploadID, 1, "8 bytes!")
+
+	for _, source := range []string{"/test-bucket/no-such-key", "/test-bucket/" + key, ""} {
+		t.Run(fmt.Sprintf("source %q", source), func(t *testing.T) {
+			req := mpRequest("PUT", "test-bucket", key, "partNumber=1&uploadId="+uploadID, http.NoBody)
+			req.Header.Set("X-Amz-Copy-Source", source)
+			w := httptest.NewRecorder()
+			handlers.PutObject(w, req)
+			assertErrorCode(t, w, http.StatusNotImplemented, s3.ErrNotImplemented)
+
+			parts, err := store.ListParts(uploadID)
+			if err != nil {
+				t.Fatalf("ListParts: %v", err)
+			}
+			if len(parts) != 1 || parts[0].ETag != etag || parts[0].Size != 8 {
+				t.Errorf("parts = %+v, want part 1 unchanged with ETag %s and size 8", parts, etag)
+			}
+		})
+	}
+}
+
 func TestMalformedChunkIsClientError(t *testing.T) {
 	bodies := map[string]string{
 		"chunk size not hex":    "zz;chunk-signature=abc\r\nhello\r\n0\r\n\r\n",

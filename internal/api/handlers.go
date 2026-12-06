@@ -943,6 +943,14 @@ func (h *Handlers) UploadPart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// UploadPartCopy is not supported. Its request has no body, so storing
+	// it as a part would replace the part with an empty one. The header is
+	// rejected even when it is empty.
+	if _, ok := r.Header["X-Amz-Copy-Source"]; ok {
+		s3.WriteErrorResponse(w, s3.ErrNotImplemented)
+		return
+	}
+
 	query := r.URL.Query()
 	uploadID := query.Get("uploadId")
 	partNumberStr := query.Get("partNumber")
