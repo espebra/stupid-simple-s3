@@ -658,14 +658,19 @@ func RequireWritePrivilege(next http.Handler) http.Handler {
 // s3Subresources are the query parameters that select an S3 operation other
 // than the one of the request's method and path alone, such as ?tagging,
 // which turns DELETE /bucket/key from DeleteObject into DeleteObjectTagging
+//
+// TestSubresourcesCoverSDKOperations checks that every subresource the
+// vendored AWS SDK sends is in this list or served.
 var s3Subresources = []string{
-	"accelerate", "acl", "analytics", "attributes", "cors", "delete",
-	"encryption", "intelligent-tiering", "inventory", "legal-hold",
-	"lifecycle", "location", "logging", "metrics", "notification",
-	"object-lock", "ownershipControls", "policy", "policyStatus",
-	"publicAccessBlock", "replication", "requestPayment", "restore",
-	"retention", "select", "tagging", "torrent", "uploads", "versioning",
-	"versions", "website",
+	"abac", "accelerate", "acl", "analytics", "annotation", "attributes",
+	"cors", "delete", "encryption", "intelligent-tiering", "inventory",
+	"legal-hold", "lifecycle", "location", "logging",
+	"metadataAnnotationTable", "metadataConfiguration",
+	"metadataInventoryTable", "metadataJournalTable", "metadataTable",
+	"metrics", "notification", "object-lock", "ownershipControls", "policy",
+	"policyStatus", "publicAccessBlock", "renameObject", "replication",
+	"requestPayment", "restore", "retention", "select", "session", "tagging",
+	"torrent", "uploads", "versioning", "versions", "website",
 }
 
 // servedSubresources are the subresources that the handlers serve, by

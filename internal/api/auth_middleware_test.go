@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -385,6 +388,10 @@ func TestRejectUnsupportedSubresources(t *testing.T) {
 		{"GET", "obj", "uploads&tagging", false},
 		{"DELETE", "obj", "versionId=3HL4kqtJlcpXroDTDmJ", false},
 		{"GET", "obj", "versionId=", false},
+		{"DELETE", "obj", "annotation", false},
+		{"PUT", "obj", "renameObject", false},
+		{"DELETE", "", "metadataConfiguration", false},
+		{"DELETE", "", "metadataTable", false},
 		// Served operations
 		{"GET", "", "location", true},
 		{"GET", "", "uploads", true},
@@ -428,5 +435,112 @@ func TestRejectUnsupportedSubresources(t *testing.T) {
 				t.Errorf("%s %s?%s status = %d, want %d", tc.method, path, tc.query, w.Code, http.StatusNotImplemented)
 			}
 		}
+	}
+}
+
+// sdkSupportedOperations are the operations of the AWS SDK that are
+// selected by a subresource and that the service serves
+var sdkSupportedOperations = map[string]bool{
+	"CreateMultipartUpload": true,
+	"DeleteObjects":         true,
+	"GetBucketLocation":     true,
+	"ListMultipartUploads":  true,
+	"ListObjectsV2":         true,
+}
+
+// sdkOperation is an S3 operation as the vendored AWS SDK sends it
+type sdkOperation struct {
+	name, method, uri string
+}
+
+// sdkOperations reads the S3 operations from the request serializers of the
+// vendored AWS SDK: the name, the HTTP method and the URI template, such as
+// "/{Key+}?tagging", of each
+func sdkOperations(t *testing.T) []sdkOperation {
+	t.Helper()
+	data, err := os.ReadFile("../../vendor/github.com/aws/aws-sdk-go-v2/service/s3/serializers.go")
+	if err != nil {
+		t.Fatalf("reading the AWS SDK serializers: %v", err)
+	}
+	opRe := regexp.MustCompile(`^func \(m \*awsRestxml_serializeOp(\w+)\) HandleSerialize`)
+	uriRe := regexp.MustCompile(`httpbinding\.SplitURI\("([^"]*)"\)`)
+	methodRe := regexp.MustCompile(`request\.Method = "(\w+)"`)
+
+	var ops []sdkOperation
+	var op sdkOperation
+	for line := range strings.Lines(string(data)) {
+		if m := opRe.FindStringSubmatch(line); m != nil {
+			op = sdkOperation{name: m[1]}
+		} else if m := uriRe.FindStringSubmatch(line); m != nil && op.name != "" {
+			op.uri = m[1]
+		} else if m := methodRe.FindStringSubmatch(line); m != nil && op.uri != "" {
+			op.method = m[1]
+			ops = append(ops, op)
+			op = sdkOperation{}
+		}
+	}
+	return ops
+}
+
+// TestSubresourcesCoverSDKOperations checks every S3 operation of the
+// vendored AWS SDK that is selected by a subresource, such as
+// DeleteObjectTagging with DELETE /{Key+}?tagging: the check of
+// subresources must pass it to the handlers if the service serves it, and
+// answer 501 NotImplemented otherwise, rather than let the handlers serve
+// it as the operation of its method and path alone. This catches
+// subresources missing from s3Subresources when the SDK is updated.
+func TestSubresourcesCoverSDKOperations(t *testing.T) {
+	ops := sdkOperations(t)
+	// Guard against a change in the SDK's code that would leave nothing to
+	// check
+	names := map[string]bool{}
+	for _, op := range ops {
+		names[op.name] = true
+	}
+	if len(ops) < 100 || !names["DeleteObjectTagging"] || !names["PutObject"] {
+		t.Fatalf("found %d operations in the AWS SDK serializers, want over 100 including DeleteObjectTagging and PutObject", len(ops))
+	}
+
+	checked := 0
+	for _, op := range ops {
+		path, rawQuery, _ := strings.Cut(op.uri, "?")
+		query, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			t.Fatalf("%s: parsing %q: %v", op.name, op.uri, err)
+		}
+		query.Del("x-id") // names the operation for the SDK, ignored by S3
+		if len(query) == 0 {
+			continue
+		}
+		var key string
+		switch path {
+		case "/":
+		case "/{Key+}":
+			key = "obj"
+		default:
+			t.Fatalf("%s: unexpected path in %q", op.name, op.uri)
+		}
+
+		served := false
+		handler := RejectUnsupportedSubresources(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			served = true
+		}))
+		req := httptest.NewRequest(op.method, "/bucket/"+key+"?"+rawQuery, nil)
+		req.SetPathValue("bucket", "bucket")
+		if key != "" {
+			req.SetPathValue("key", key)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		checked++
+
+		if want := sdkSupportedOperations[op.name]; served != want {
+			t.Errorf("%s (%s %s): served = %v, want %v", op.name, op.method, op.uri, served, want)
+		} else if !served && w.Code != http.StatusNotImplemented {
+			t.Errorf("%s (%s %s): status = %d, want %d", op.name, op.method, op.uri, w.Code, http.StatusNotImplemented)
+		}
+	}
+	if checked < len(sdkSupportedOperations) {
+		t.Errorf("checked %d operations with subresources, want at least %d", checked, len(sdkSupportedOperations))
 	}
 }
