@@ -361,3 +361,72 @@ func TestAuthMiddlewarePresignedAuth(t *testing.T) {
 		},
 	})
 }
+
+// TestRejectUnsupportedSubresources checks which requests the check of
+// subresources passes to the handlers, and which it answers with 501
+// NotImplemented
+func TestRejectUnsupportedSubresources(t *testing.T) {
+	for _, tc := range []struct {
+		method, key, query string
+		served             bool
+	}{
+		// Unsupported operations, which the handlers would serve as the
+		// plain operation of the method and path
+		{"DELETE", "obj", "tagging", false},
+		{"DELETE", "", "cors", false},
+		{"DELETE", "", "policy", false},
+		{"PUT", "obj", "tagging", false},
+		{"PUT", "obj", "acl", false},
+		{"PUT", "", "versioning", false},
+		{"GET", "obj", "tagging", false},
+		{"GET", "", "versioning", false},
+		{"GET", "", "versions", false},
+		{"POST", "obj", "restore", false},
+		{"GET", "obj", "uploads&tagging", false},
+		{"DELETE", "obj", "versionId=3HL4kqtJlcpXroDTDmJ", false},
+		{"GET", "obj", "versionId=", false},
+		// Served operations
+		{"GET", "", "location", true},
+		{"GET", "", "uploads", true},
+		{"GET", "", "list-type=2&prefix=a&delimiter=/", true},
+		{"POST", "", "delete", true},
+		{"POST", "obj", "uploads", true},
+		{"POST", "obj", "uploadId=x", true},
+		{"PUT", "obj", "uploadId=x&partNumber=1", true},
+		{"GET", "obj", "uploadId=x", true},
+		{"DELETE", "obj", "uploadId=x", true},
+		{"GET", "obj", "", true},
+		{"GET", "obj", "x-id=GetObject", true},
+		{"GET", "obj", "response-content-type=text/plain", true},
+		{"GET", "obj", "versionId=null", true},
+		{"DELETE", "obj", "versionId=null", true},
+	} {
+		for _, trailingSlash := range []bool{false, true} {
+			if trailingSlash && tc.key != "" {
+				continue
+			}
+			served := false
+			handler := RejectUnsupportedSubresources(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				served = true
+			}))
+			path := "/bucket"
+			if tc.key != "" || trailingSlash {
+				path += "/" + tc.key
+			}
+			req := httptest.NewRequest(tc.method, path+"?"+tc.query, nil)
+			req.SetPathValue("bucket", "bucket")
+			if tc.key != "" || trailingSlash {
+				req.SetPathValue("key", tc.key)
+			}
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+
+			if served != tc.served {
+				t.Errorf("%s %s?%s served = %v, want %v", tc.method, path, tc.query, served, tc.served)
+			}
+			if !tc.served && w.Code != http.StatusNotImplemented {
+				t.Errorf("%s %s?%s status = %d, want %d", tc.method, path, tc.query, w.Code, http.StatusNotImplemented)
+			}
+		}
+	}
+}

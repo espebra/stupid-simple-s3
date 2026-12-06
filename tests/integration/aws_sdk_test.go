@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 // TestAWSSDK_CreateBucket tests bucket creation
@@ -1524,5 +1526,123 @@ func TestAWSSDK_KeysWithDotSegmentsAndRepeatedSlashes(t *testing.T) {
 	want := slices.Sorted(slices.Values(keys))
 	if !slices.Equal(listed, want) {
 		t.Errorf("listed %q, want %q", listed, want)
+	}
+}
+
+// TestAWSSDK_UnsupportedSubresources checks that S3 operations that are
+// not supported, selected by a subresource such as ?tagging or by a version
+// ID, answer NotImplemented and leave the object or bucket alone. Without
+// the check they were served as the plain operation of their method and
+// path, so removing an object's tags deleted the object, and removing a
+// bucket's CORS configuration deleted the bucket.
+func TestAWSSDK_UnsupportedSubresources(t *testing.T) {
+	ts := NewTestServer(t)
+	defer ts.Close()
+
+	ctx := context.Background()
+	client := ts.AWSClient(ctx)
+
+	const key = "tagged.txt"
+	content := []byte("must survive")
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(TestBucket),
+		Key:    aws.String(key),
+		Body:   bytes.NewReader(content),
+	}); err != nil {
+		t.Fatalf("PutObject failed: %v", err)
+	}
+	const emptyBucket = "empty-bucket"
+	if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(emptyBucket)}); err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+
+	assertNotImplemented := func(t *testing.T, err error) {
+		t.Helper()
+		var apiErr smithy.APIError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "NotImplemented" {
+			t.Errorf("err = %v, want NotImplemented", err)
+		}
+	}
+
+	for name, call := range map[string]func() error{
+		"DeleteObjectTagging": func() error {
+			_, err := client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(TestBucket), Key: aws.String(key)})
+			return err
+		},
+		"PutObjectTagging": func() error {
+			_, err := client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
+				Bucket:  aws.String(TestBucket),
+				Key:     aws.String(key),
+				Tagging: &types.Tagging{TagSet: []types.Tag{{Key: aws.String("k"), Value: aws.String("v")}}},
+			})
+			return err
+		},
+		"GetObjectTagging": func() error {
+			_, err := client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(TestBucket), Key: aws.String(key)})
+			return err
+		},
+		"PutObjectAcl": func() error {
+			_, err := client.PutObjectAcl(ctx, &s3.PutObjectAclInput{Bucket: aws.String(TestBucket), Key: aws.String(key), ACL: types.ObjectCannedACLPrivate})
+			return err
+		},
+		"DeleteObject with a version ID": func() error {
+			_, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(TestBucket), Key: aws.String(key), VersionId: aws.String("3HL4kqtJlcpXroDTDmJ")})
+			return err
+		},
+		"DeleteBucketCors": func() error {
+			_, err := client.DeleteBucketCors(ctx, &s3.DeleteBucketCorsInput{Bucket: aws.String(emptyBucket)})
+			return err
+		},
+		"DeleteBucketPolicy": func() error {
+			_, err := client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: aws.String(emptyBucket)})
+			return err
+		},
+		"DeleteBucketLifecycle": func() error {
+			_, err := client.DeleteBucketLifecycle(ctx, &s3.DeleteBucketLifecycleInput{Bucket: aws.String(emptyBucket)})
+			return err
+		},
+		"GetBucketVersioning": func() error {
+			_, err := client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(emptyBucket)})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertNotImplemented(t, call())
+		})
+	}
+
+	t.Run("DeleteObjects with a version ID", func(t *testing.T) {
+		out, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(TestBucket),
+			Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: aws.String(key), VersionId: aws.String("3HL4kqtJlcpXroDTDmJ")}}},
+		})
+		if err != nil {
+			t.Fatalf("DeleteObjects failed: %v", err)
+		}
+		if len(out.Deleted) != 0 || len(out.Errors) != 1 || aws.ToString(out.Errors[0].Code) != "NotImplemented" {
+			t.Errorf("Deleted %d, Errors %+v, want one NotImplemented error", len(out.Deleted), out.Errors)
+		}
+	})
+
+	// The object and the bucket are intact
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(TestBucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatalf("GetObject failed: %v", err)
+	}
+	data, err := io.ReadAll(got.Body)
+	_ = got.Body.Close()
+	if err != nil || !bytes.Equal(data, content) {
+		t.Errorf("object content = %q, %v, want %q", data, err, content)
+	}
+	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(emptyBucket)}); err != nil {
+		t.Errorf("HeadBucket of the empty bucket failed: %v", err)
+	}
+
+	// The version ID "null" names the object in a bucket without versioning
+	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(TestBucket), Key: aws.String(key), VersionId: aws.String("null")}); err != nil {
+		t.Fatalf("DeleteObject with version ID null failed: %v", err)
+	}
+	if _, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(TestBucket), Key: aws.String(key)}); err == nil {
+		t.Error("object still exists after DeleteObject with version ID null")
 	}
 }

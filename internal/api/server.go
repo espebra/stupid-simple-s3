@@ -67,10 +67,10 @@ const allowedMethods = "DELETE, GET, HEAD, POST, PUT"
 func (s *Server) setupRoutes() {
 	authMiddleware := AuthMiddleware(s.cfg)
 	read := func(h http.HandlerFunc) http.Handler {
-		return MetricsMiddleware(authMiddleware(h))
+		return MetricsMiddleware(authMiddleware(RejectUnsupportedSubresources(h)))
 	}
 	write := func(h http.HandlerFunc) http.Handler {
-		return MetricsMiddleware(authMiddleware(RequireWritePrivilege(h)))
+		return MetricsMiddleware(authMiddleware(RequireWritePrivilege(RejectUnsupportedSubresources(h))))
 	}
 
 	s.routes = map[string]routes{
