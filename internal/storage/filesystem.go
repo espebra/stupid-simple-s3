@@ -312,7 +312,17 @@ func (fs *FilesystemStorage) CreateBucket(name string) error {
 		return ErrBucketAlreadyExists
 	}
 
-	if err := os.MkdirAll(bucketPath, 0700); err != nil {
+	// The bucket exists once its objects directory does, so its ID is
+	// written first. An ID left by a deletion that failed half-way is
+	// replaced.
+	bucketDir := filepath.Dir(bucketPath)
+	if err := os.MkdirAll(bucketDir, 0700); err != nil {
+		return fmt.Errorf("creating bucket directory: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(bucketDir, bucketIDFile), []byte(uuid.New().String()), 0600); err != nil {
+		return fmt.Errorf("writing bucket ID: %w", err)
+	}
+	if err := os.Mkdir(bucketPath, 0700); err != nil && !os.IsExist(err) {
 		return fmt.Errorf("creating bucket directory: %w", err)
 	}
 	if err := os.Mkdir(fs.bucketTmpDir(name), 0700); err != nil && !os.IsExist(err) {
@@ -327,6 +337,27 @@ func (fs *FilesystemStorage) CreateBucket(name string) error {
 // in one directory per bucket, on the same filesystem as the objects, lets
 // CleanupStaleTempFiles find leftovers without walking the whole bucket.
 // The bucket name is cleaned as a rooted path, as in keyToPath.
+// bucketIDFile is the file in a bucket's directory that holds the bucket's
+// ID, a UUID written when the bucket is created. A bucket deleted and
+// created again gets a new ID, so that multipart uploads created in the old
+// bucket, which record its ID, cannot be completed into the new one.
+const bucketIDFile = "id"
+
+// bucketID returns the ID of a bucket, or "" if it has none, as buckets
+// created before buckets had IDs do. Callers that need the ID to stay the
+// ID of the bucket must hold the bucket's lock, which CreateBucket and
+// DeleteBucket take exclusively.
+func (fs *FilesystemStorage) bucketID(bucket string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(fs.basePath, "buckets", filepath.Clean("/"+bucket), bucketIDFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reading bucket ID: %w", err)
+	}
+	return string(data), nil
+}
+
 func (fs *FilesystemStorage) bucketTmpDir(bucket string) string {
 	return filepath.Join(fs.basePath, "buckets", filepath.Clean("/"+bucket), "tmp")
 }

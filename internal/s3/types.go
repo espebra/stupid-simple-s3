@@ -229,6 +229,11 @@ type MultipartUploadMetadata struct {
 	Created      time.Time         `json:"created"`
 	ContentType  string            `json:"content_type,omitempty"`
 	UserMetadata map[string]string `json:"user_metadata,omitempty"`
+	// BucketID is the ID of the bucket when the upload was created. The
+	// upload only belongs to a bucket with the same ID, not to one created
+	// with the same name after the bucket was deleted. Empty for uploads
+	// created before buckets had IDs, which belong to buckets without one.
+	BucketID string `json:"bucket_id,omitempty"`
 }
 
 // PartMetadata stores information about an uploaded part
