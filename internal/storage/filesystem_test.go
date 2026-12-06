@@ -862,10 +862,15 @@ func TestCompleteMultipartUploadLegacyPart(t *testing.T) {
 		t.Fatalf("UploadPart 2 failed: %v", err)
 	}
 
-	// Rewrite part 1's metadata as an older version stored it
+	// Rewrite part 1 as an older version stored it, with its data in
+	// part.00001 and no checksum or data file in its metadata
+	uploadPath := filepath.Join(storage.multipartPath, uploadID)
+	if err := os.Rename(partDataPath(t, storage, uploadID, 1), filepath.Join(uploadPath, "part.00001")); err != nil {
+		t.Fatalf("moving part data: %v", err)
+	}
 	legacy := s3.PartMetadata{PartNumber: 1, ETag: "\"legacy-etag\"", Size: part1Meta.Size}
 	data, _ := json.Marshal(legacy)
-	if err := os.WriteFile(filepath.Join(storage.multipartPath, uploadID, "part.00001.meta"), data, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(uploadPath, "part.00001.meta"), data, 0600); err != nil {
 		t.Fatalf("writing legacy part metadata: %v", err)
 	}
 
@@ -878,6 +883,110 @@ func TestCompleteMultipartUploadLegacyPart(t *testing.T) {
 	}
 	if want := compositeChecksum(part1Content, part2Content); objMeta.ChecksumSHA256 != want {
 		t.Errorf("ChecksumSHA256 = %q, want %q", objMeta.ChecksumSHA256, want)
+	}
+}
+
+// partDataPath returns the path of the file that holds the data of a part
+func partDataPath(t *testing.T, storage *FilesystemStorage, uploadID string, partNumber int) string {
+	t.Helper()
+	partFilename := fmt.Sprintf("part.%05d", partNumber)
+	var meta s3.PartMetadata
+	if err := readJSONFile(filepath.Join(storage.uploadDir(uploadID), partFilename+".meta"), &meta); err != nil {
+		t.Fatalf("reading part %d metadata: %v", partNumber, err)
+	}
+	return filepath.Join(storage.uploadDir(uploadID), partDataFile(&meta, partFilename))
+}
+
+// TestFailedPartReplacementKeepsPart checks that when the metadata of a
+// replacement of a part cannot be put in place, the part it was replacing
+// is left intact, so that completing the upload with the part's ETag gives
+// the part's data and a checksum of that data. The replacement has the
+// same size, so the size check in CompleteMultipartUpload cannot catch a
+// mismatch.
+func TestFailedPartReplacementKeepsPart(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	uploadID, err := storage.CreateMultipartUpload(testBucket, "replaced.bin", "application/octet-stream", nil)
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload failed: %v", err)
+	}
+	oldContent := []byte("old part")
+	partMeta, err := storage.UploadPart(uploadID, 1, bytes.NewReader(oldContent))
+	if err != nil {
+		t.Fatalf("UploadPart failed: %v", err)
+	}
+
+	// Replace the part with data of the same size, and fail the rename of
+	// its metadata by never writing the metadata temp file
+	uploadPath := storage.uploadDir(uploadID)
+	dataTmpPath := filepath.Join(uploadPath, "part.00001.tmp.replacement")
+	if err := os.WriteFile(dataTmpPath, []byte("new part"), 0600); err != nil {
+		t.Fatalf("writing replacement: %v", err)
+	}
+	replacement := &s3.PartMetadata{PartNumber: 1, Size: 8, DataFile: "part.00001.replacement"}
+	if err := storage.commitPart(uploadPath, "part.00001", dataTmpPath, filepath.Join(uploadPath, "part.00001.meta.tmp.replacement"), replacement); err == nil {
+		t.Fatal("commitPart succeeded without a metadata file")
+	}
+	if _, err := os.Stat(filepath.Join(uploadPath, replacement.DataFile)); !os.IsNotExist(err) {
+		t.Errorf("replacement data file left behind: %v", err)
+	}
+
+	objMeta, err := storage.CompleteMultipartUpload(uploadID, []s3.CompletedPartInput{
+		{PartNumber: 1, ETag: partMeta.ETag},
+	})
+	if err != nil {
+		t.Fatalf("CompleteMultipartUpload failed: %v", err)
+	}
+	if want := compositeChecksum(oldContent); objMeta.ChecksumSHA256 != want {
+		t.Errorf("ChecksumSHA256 = %q, want %q", objMeta.ChecksumSHA256, want)
+	}
+	reader, _, err := storage.GetObject(testBucket, "replaced.bin")
+	if err != nil {
+		t.Fatalf("GetObject failed: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	if got, _ := io.ReadAll(reader); !bytes.Equal(got, oldContent) {
+		t.Errorf("content = %q, want %q", got, oldContent)
+	}
+}
+
+// TestPartReplacementRemovesOldData checks that replacing a part leaves
+// only the new data file in the upload directory
+func TestPartReplacementRemovesOldData(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	uploadID, err := storage.CreateMultipartUpload(testBucket, "key", "application/octet-stream", nil)
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload failed: %v", err)
+	}
+	var last *s3.PartMetadata
+	for _, content := range []string{"one", "two", "three"} {
+		if last, err = storage.UploadPart(uploadID, 1, strings.NewReader(content)); err != nil {
+			t.Fatalf("UploadPart failed: %v", err)
+		}
+	}
+	entries, err := os.ReadDir(storage.uploadDir(uploadID))
+	if err != nil {
+		t.Fatalf("reading upload directory: %v", err)
+	}
+	var dataFiles []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "part.") && !strings.HasSuffix(e.Name(), ".meta") {
+			dataFiles = append(dataFiles, e.Name())
+		}
+	}
+	if !slices.Equal(dataFiles, []string{last.DataFile}) {
+		t.Errorf("part data files = %v, want [%s]", dataFiles, last.DataFile)
+	}
+
+	parts, err := storage.ListParts(uploadID)
+	if err != nil {
+		t.Fatalf("ListParts failed: %v", err)
+	}
+	if len(parts) != 1 || parts[0].ETag != last.ETag || parts[0].LastModified.IsZero() {
+		t.Errorf("ListParts = %+v, want part 1 with ETag %s and a LastModified", parts, last.ETag)
 	}
 }
 

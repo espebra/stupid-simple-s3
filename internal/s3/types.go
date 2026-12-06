@@ -238,7 +238,13 @@ type PartMetadata struct {
 	Size       int64  `json:"size"`
 	// ChecksumSHA256 is the base64-encoded SHA-256 of the part data
 	ChecksumSHA256 string `json:"checksum_sha256,omitempty"`
+	// DataFile is the name of the file in the upload directory that holds
+	// the part data. Each upload of a part has its own, so that the data of
+	// the part it replaces is kept until its metadata is in place. Empty for
+	// parts uploaded before data files were named per upload, whose data is
+	// in "part.NNNNN".
+	DataFile string `json:"data_file,omitempty"`
 	// LastModified is when the part was uploaded. It is not stored in the
-	// metadata file; ListParts fills it in from the part file.
+	// metadata file; ListParts fills it in from the metadata file.
 	LastModified time.Time `json:"-"`
 }
