@@ -259,6 +259,7 @@ Notes:
 - As in S3, every part of a multipart upload except the last must be at least 5 MiB. CompleteMultipartUpload fails with `EntityTooSmall` otherwise.
 - ListMultipartUploads supports `prefix`, `key-marker`, `upload-id-marker` and `max-uploads`. `delimiter` is ignored.
 - ListParts supports `part-number-marker` and `max-parts`.
+- Other S3 operations, selected by a subresource such as `?tagging`, `?acl`, `?cors`, `?policy`, `?lifecycle` or `?versioning`, are not supported and answer `501 NotImplemented`, as does a `versionId` other than `null`, which names the object in a bucket without versioning. In DeleteObjects, an object with such a version ID fails with `NotImplemented` and is not deleted.
 - UploadPartCopy (UploadPart with an `x-amz-copy-source` header) is not supported and answers `501 NotImplemented`. Clients that copy large objects within S3 with it, such as `aws s3 cp` between two S3 locations above the multipart threshold, need the threshold raised or must download and upload the object instead.
 - CopyObject supports `x-amz-metadata-directive`: `COPY` (the default) keeps the source's content type and user metadata, `REPLACE` takes them from the request. Other `x-amz-copy-source-*` conditions are not supported.
 - ListObjects (version 1) supports `prefix`, `delimiter`, `marker` and `max-keys`, and returns `NextMarker` for truncated pages listed with a delimiter.

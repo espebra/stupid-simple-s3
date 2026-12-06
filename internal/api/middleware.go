@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -648,6 +649,63 @@ func RequireWritePrivilege(next http.Handler) http.Handler {
 		if cred == nil || !cred.CanWrite() {
 			metrics.AuthFailuresTotal.WithLabelValues(metrics.AuthReasonAccessDenied).Inc()
 			s3.WriteErrorResponse(w, s3.ErrAccessDenied)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// s3Subresources are the query parameters that select an S3 operation other
+// than the one of the request's method and path alone, such as ?tagging,
+// which turns DELETE /bucket/key from DeleteObject into DeleteObjectTagging
+var s3Subresources = []string{
+	"accelerate", "acl", "analytics", "attributes", "cors", "delete",
+	"encryption", "intelligent-tiering", "inventory", "legal-hold",
+	"lifecycle", "location", "logging", "metrics", "notification",
+	"object-lock", "ownershipControls", "policy", "policyStatus",
+	"publicAccessBlock", "replication", "requestPayment", "restore",
+	"retention", "select", "tagging", "torrent", "uploads", "versioning",
+	"versions", "website",
+}
+
+// servedSubresources are the subresources that the handlers serve, by
+// method, on bucket paths and on object paths
+var servedSubresources = map[string]struct{ bucket, object []string }{
+	http.MethodGet:  {bucket: []string{"location", "uploads"}},
+	http.MethodPost: {bucket: []string{"delete"}, object: []string{"uploads"}},
+}
+
+// RejectUnsupportedSubresources answers 501 NotImplemented to a request for
+// an S3 operation that is not supported, selected by a subresource or by a
+// version ID. The handlers only look for the query parameters they serve,
+// so without this check such a request would be served as the operation
+// of its method and path alone: DELETE /bucket/key?tagging would delete the
+// object, and PUT /bucket/key?acl would replace it with the request body.
+//
+// A version ID of "null" is accepted, as it names the object in a bucket
+// without versioning. Other query parameters are ignored, as SDKs add some
+// of their own, such as x-id.
+func RejectUnsupportedSubresources(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		query := r.URL.Query()
+		served := servedSubresources[r.Method].object
+		// A bucket path with a trailing slash ("/bucket/") is served by the
+		// bucket handlers
+		if r.PathValue("key") == "" {
+			served = servedSubresources[r.Method].bucket
+		}
+		for _, name := range s3Subresources {
+			if query.Has(name) && !slices.Contains(served, name) {
+				s3.WriteErrorResponse(w, s3.ErrNotImplemented)
+				return
+			}
+		}
+		if v, ok := query["versionId"]; ok && !slices.Equal(v, []string{"null"}) {
+			s3.WriteErrorResponse(w, s3.ErrNotImplemented)
 			return
 		}
 		next.ServeHTTP(w, r)

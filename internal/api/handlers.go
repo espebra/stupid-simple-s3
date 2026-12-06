@@ -1494,6 +1494,17 @@ func (h *Handlers) DeleteObjects(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, obj := range deleteReq.Objects {
+		// Versions are not supported, so deleting one must not delete the
+		// object. "null" names the object in a bucket without versioning.
+		if obj.VersionId != "" && obj.VersionId != "null" {
+			result.Error = append(result.Error, s3.DeleteError{
+				Key:       obj.Key,
+				VersionId: obj.VersionId,
+				Code:      string(s3.ErrNotImplemented),
+				Message:   "Object versions are not supported",
+			})
+			continue
+		}
 		err := h.storage.DeleteObject(bucket, obj.Key)
 		if errors.Is(err, storage.ErrInvalidKey) {
 			result.Error = append(result.Error, s3.DeleteError{
