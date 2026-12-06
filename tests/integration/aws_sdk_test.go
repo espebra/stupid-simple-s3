@@ -1605,6 +1605,22 @@ func TestAWSSDK_UnsupportedSubresources(t *testing.T) {
 			_, err := client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(emptyBucket)})
 			return err
 		},
+		"DeleteObjectAnnotation": func() error {
+			_, err := client.DeleteObjectAnnotation(ctx, &s3.DeleteObjectAnnotationInput{Bucket: aws.String(TestBucket), Key: aws.String(key), AnnotationName: aws.String("note")})
+			return err
+		},
+		"RenameObject onto the object": func() error {
+			_, err := client.RenameObject(ctx, &s3.RenameObjectInput{Bucket: aws.String(TestBucket), Key: aws.String(key), RenameSource: aws.String("/" + TestBucket + "/other.txt")})
+			return err
+		},
+		"DeleteBucketMetadataConfiguration": func() error {
+			_, err := client.DeleteBucketMetadataConfiguration(ctx, &s3.DeleteBucketMetadataConfigurationInput{Bucket: aws.String(emptyBucket)})
+			return err
+		},
+		"DeleteBucketMetadataTableConfiguration": func() error {
+			_, err := client.DeleteBucketMetadataTableConfiguration(ctx, &s3.DeleteBucketMetadataTableConfigurationInput{Bucket: aws.String(emptyBucket)})
+			return err
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assertNotImplemented(t, call())
