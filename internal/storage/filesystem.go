@@ -995,13 +995,6 @@ func (fs *FilesystemStorage) ListObjects(bucket string, opts ListObjectsOptions)
 	skipPrefix := ""
 	if opts.Marker != "" {
 		startKey = opts.Marker
-		// A marker that is a common prefix ended the previous page, so the
-		// keys under it were rolled up into it and must not be listed again
-		if rest, ok := strings.CutPrefix(opts.Marker, opts.Prefix); ok && opts.Delimiter != "" {
-			if i := strings.Index(rest, opts.Delimiter); i >= 0 && i+len(opts.Delimiter) == len(rest) {
-				skipPrefix = opts.Marker
-			}
-		}
 	}
 	if opts.ContinuationToken != "" {
 		// Decode continuation token (see listToken)
@@ -1059,6 +1052,17 @@ func (fs *FilesystemStorage) ListObjects(bucket string, opts ListObjectsOptions)
 				afterPrefix := e.key[len(opts.Prefix):]
 				if delimIdx := strings.Index(afterPrefix, opts.Delimiter); delimIdx >= 0 {
 					commonPrefix := opts.Prefix + afterPrefix[:delimIdx+len(opts.Delimiter)]
+					// As in S3, a common prefix is listed only if it sorts
+					// after the start of the listing, even when keys under
+					// it do. This also keeps a marker that is a common
+					// prefix, which ended the previous page, from listing
+					// that prefix again.
+					if startKey != "" && commonPrefix <= startKey {
+						if next, ok := prefixSuccessor(commonPrefix); ok {
+							cursor, done = next, false
+						}
+						return false
+					}
 					if count >= opts.MaxKeys {
 						return truncate()
 					}

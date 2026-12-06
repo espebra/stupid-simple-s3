@@ -40,23 +40,24 @@ func (in *listFuzzInput) str(maxLen int) string {
 	return sb.String()
 }
 
-// listModel is the reference listing: the keys after startKey, and not under
-// skipPrefix if it is not empty, that start with prefix, with the keys whose
-// remainder after the prefix contains the delimiter rolled up into one
-// common prefix each, in byte order. keys must be sorted.
-func listModel(keys []string, prefix, delimiter, startKey, skipPrefix string) []string {
+// listModel is the reference listing: the keys after startKey that start
+// with prefix, with the keys whose remainder after the prefix contains the
+// delimiter rolled up into one common prefix each, in byte order. As in S3,
+// a common prefix is only listed if it sorts after startKey itself. keys
+// must be sorted.
+func listModel(keys []string, prefix, delimiter, startKey string) []string {
 	var out []string
 	for _, k := range keys {
 		if k <= startKey || !strings.HasPrefix(k, prefix) {
-			continue
-		}
-		if skipPrefix != "" && strings.HasPrefix(k, skipPrefix) {
 			continue
 		}
 		if delimiter != "" {
 			rest := k[len(prefix):]
 			if i := strings.Index(rest, delimiter); i >= 0 {
 				cp := prefix + rest[:i+len(delimiter)]
+				if cp <= startKey {
+					continue
+				}
 				if len(out) == 0 || out[len(out)-1] != cp {
 					out = append(out, cp)
 				}
@@ -66,18 +67,6 @@ func listModel(keys []string, prefix, delimiter, startKey, skipPrefix string) []
 		out = append(out, k)
 	}
 	return out
-}
-
-// isCommonPrefix reports whether s, as a V1 marker, is a common prefix of
-// the listing of prefix and delimiter: the prefix, then a remainder whose
-// first delimiter ends it
-func isCommonPrefix(s, prefix, delimiter string) bool {
-	rest, ok := strings.CutPrefix(s, prefix)
-	if !ok || delimiter == "" {
-		return false
-	}
-	i := strings.Index(rest, delimiter)
-	return i >= 0 && i+len(delimiter) == len(rest)
 }
 
 // listPages pages through a listing, V2 with continuation tokens or V1 with
@@ -261,20 +250,14 @@ func FuzzListObjects(f *testing.F) {
 		}
 		for i, s := range storages {
 			// V2: StartAfter, then continuation tokens
-			want := listModel(keys, prefix, delimiter, marker, "")
+			want := listModel(keys, prefix, delimiter, marker)
 			opts := ListObjectsOptions{Prefix: prefix, Delimiter: delimiter, MaxKeys: maxKeys, StartAfter: marker}
 			if got := listPages(t, s, opts, false, sizes); !slices.Equal(got, want) {
 				t.Fatalf("storage %d V2 listing of %q with prefix %q, delimiter %q, start-after %q, max-keys %d:\n got %q\nwant %q",
 					i, keys, prefix, delimiter, marker, maxKeys, got, want)
 			}
 
-			// V1: Marker, then NextMarker. A marker that is a common prefix
-			// skips the keys under it, as NextMarker may be one.
-			skip := ""
-			if isCommonPrefix(marker, prefix, delimiter) {
-				skip = marker
-			}
-			want = listModel(keys, prefix, delimiter, marker, skip)
+			// V1: Marker, then NextMarker
 			opts = ListObjectsOptions{Prefix: prefix, Delimiter: delimiter, MaxKeys: maxKeys, Marker: marker}
 			if got := listPages(t, s, opts, true, sizes); !slices.Equal(got, want) {
 				t.Fatalf("storage %d V1 listing of %q with prefix %q, delimiter %q, marker %q, max-keys %d:\n got %q\nwant %q",
