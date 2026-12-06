@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sync"
@@ -1203,5 +1204,84 @@ func TestConcurrentConditionalPuts(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("%d temp files left behind", len(entries))
+	}
+}
+
+// TestCreateBucketWaitsForDeleteBucket checks that creating a bucket while
+// it is being deleted waits for the deletion to finish. DeleteBucket
+// removes the objects directory before the rest of the bucket directory, so
+// a bucket created in between would be removed by the deletion after its
+// creation succeeded.
+func TestCreateBucketWaitsForDeleteBucket(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	// Stop a deletion of the test bucket between its two removals, holding
+	// the bucket's lock as DeleteBucket does
+	bucketPath := filepath.Join(storage.basePath, "buckets", testBucket)
+	lock := storage.bucketLock(testBucket)
+	lock.Lock()
+	if err := os.Remove(filepath.Join(bucketPath, "objects")); err != nil {
+		lock.Unlock()
+		t.Fatalf("removing objects directory: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- storage.CreateBucket(testBucket) }()
+
+	select {
+	case err := <-done:
+		lock.Unlock()
+		t.Fatalf("CreateBucket returned %v while the bucket was being deleted", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Finish the deletion
+	err := os.RemoveAll(bucketPath)
+	lock.Unlock()
+	if err != nil {
+		t.Fatalf("removing bucket directory: %v", err)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+	if exists, err := storage.BucketExists(testBucket); err != nil || !exists {
+		t.Errorf("BucketExists = %v, %v after CreateBucket, want true", exists, err)
+	}
+}
+
+// TestConcurrentCreateBucket checks that of several concurrent creations of
+// the same bucket, one succeeds and the others find that it exists
+func TestConcurrentCreateBucket(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	const creators = 8
+	for i := range 50 {
+		name := fmt.Sprintf("bucket-%d", i)
+		errs := make(chan error, creators)
+		var start sync.WaitGroup
+		start.Add(1)
+		for range creators {
+			go func() {
+				start.Wait()
+				errs <- storage.CreateBucket(name)
+			}()
+		}
+		start.Done()
+
+		created := 0
+		for range creators {
+			switch err := <-errs; {
+			case err == nil:
+				created++
+			case !errors.Is(err, ErrBucketAlreadyExists):
+				t.Fatalf("CreateBucket(%q) failed: %v", name, err)
+			}
+		}
+		if created != 1 {
+			t.Fatalf("%d of %d concurrent CreateBucket(%q) succeeded, want 1", created, creators, name)
+		}
 	}
 }
