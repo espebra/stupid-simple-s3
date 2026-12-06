@@ -214,6 +214,11 @@ type ObjectMetadata struct {
 	// Empty for objects stored before SHA-256 checksums were introduced.
 	ChecksumSHA256 string            `json:"checksum_sha256,omitempty"`
 	UserMetadata   map[string]string `json:"user_metadata,omitempty"`
+	// DataFile is the name of the file in the object's directory that holds
+	// the object data. Each write has its own, so that the data of the object
+	// it replaces is kept until its metadata is in place. Empty for objects
+	// stored before data files were named per write, whose data is in "data".
+	DataFile string `json:"data_file,omitempty"`
 }
 
 // MultipartUploadMetadata stores multipart upload metadata

@@ -345,6 +345,22 @@ func (fs *FilesystemStorage) createTempFiles(bucket string) (dataTmpFile *os.Fil
 	return dataTmpFile, dataTmpPath, metaTmpPath, nil
 }
 
+// newDataFile returns the name that the data temp file at dataTmpPath gets
+// in the object directory: "data." and the random name of the temp file, so
+// that it is unique to the write
+func newDataFile(dataTmpPath string) string {
+	return "data." + strings.TrimSuffix(filepath.Base(dataTmpPath), ".data")
+}
+
+// objectDataFile returns the name of the file in an object's directory that
+// holds its data
+func objectDataFile(meta *s3.ObjectMetadata) string {
+	if meta.DataFile == "" {
+		return "data"
+	}
+	return meta.DataFile
+}
+
 // BucketExists checks if a bucket exists
 func (fs *FilesystemStorage) BucketExists(name string) (bool, error) {
 	if err := ValidateBucketName(name); err != nil {
@@ -624,6 +640,7 @@ func (fs *FilesystemStorage) PutObjectConditional(bucket, key string, contentTyp
 		LastModified:   now,
 		UserMetadata:   metadata,
 		ChecksumSHA256: EncodeChecksum(sum),
+		DataFile:       newDataFile(tmpPath),
 	}
 
 	if err := writeJSONFile(metaTmpPath, objMeta); err != nil {
@@ -673,7 +690,7 @@ func (fs *FilesystemStorage) openObject(objPath string) (*os.File, *s3.ObjectMet
 		return nil, nil, err
 	}
 
-	file, err := open(filepath.Join(objPath, "data"))
+	file, err := open(filepath.Join(objPath, objectDataFile(meta)))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil, ErrObjectNotFound
@@ -705,26 +722,41 @@ func readObjectMetadata(metaPath string) (*s3.ObjectMetadata, error) {
 }
 
 // commitObject creates an object's directory and moves its data and
-// metadata temp files into place. This happens under the object's commit
-// lock, so a concurrent delete cannot remove the directory first, and
-// concurrent writes to the same key cannot interleave and leave the data of
-// one write with the metadata of another. If the metadata cannot be
-// renamed, the data file is removed as well. If cond is not nil, it is
-// checked against the object being replaced under the same lock, so that of
-// several conditional writes to the same key, each sees the object the
-// previous one committed. If it fails, the temp files are removed.
+// metadata temp files into place. The data file has a name of its own
+// (meta.DataFile), so renaming it does not touch the object being replaced.
+// The rename of the metadata is what replaces it, and only then is the old
+// data file removed. If the metadata cannot be renamed, the new data file is
+// removed and the old object is left as it was.
+//
+// This happens under the object's commit lock, so a concurrent delete
+// cannot remove the directory first, and concurrent writes to the same key
+// cannot interleave. If cond is not nil, it is checked against the object
+// being replaced under the same lock, so that of several conditional writes
+// to the same key, each sees the object the previous one committed. If it
+// fails, the temp files are removed.
 func (fs *FilesystemStorage) commitObject(bucket, objPath, dataTmpPath, metaTmpPath string, meta *s3.ObjectMetadata, cond WriteCondition) error {
 	commit := fs.commitLock(objPath)
 	commit.Lock()
 	defer commit.Unlock()
 
+	metaPath := filepath.Join(objPath, "meta.json")
+	previous, err := readObjectMetadata(metaPath)
+	if errors.Is(err, ErrObjectNotFound) {
+		previous, err = nil, nil
+	}
 	if cond != nil {
-		if err := checkWriteCondition(objPath, cond); err != nil {
+		if err == nil {
+			err = cond(previous)
+		}
+		if err != nil {
 			_ = os.Remove(dataTmpPath)
 			_ = os.Remove(metaTmpPath)
 			return err
 		}
 	}
+	// Without a condition, an object whose metadata cannot be read is
+	// replaced. Its data files are found by reading the directory instead.
+	unreadable := err != nil
 
 	// The directory is created under the lock, so that a delete of the
 	// same key cannot remove it before the renames. Deletes of other keys
@@ -736,21 +768,48 @@ func (fs *FilesystemStorage) commitObject(bucket, objPath, dataTmpPath, metaTmpP
 		return err
 	}
 
-	dataPath := filepath.Join(objPath, "data")
+	dataFile := objectDataFile(meta)
+	dataPath := filepath.Join(objPath, dataFile)
 	if err := rename(dataTmpPath, dataPath); err != nil {
 		_ = os.Remove(dataTmpPath)
 		_ = os.Remove(metaTmpPath)
 		return fmt.Errorf("renaming data file: %w", err)
 	}
-	if err := rename(metaTmpPath, filepath.Join(objPath, "meta.json")); err != nil {
+	if err := rename(metaTmpPath, metaPath); err != nil {
 		_ = os.Remove(metaTmpPath)
 		_ = os.Remove(dataPath)
 		return fmt.Errorf("renaming metadata file: %w", err)
 	}
+
+	// The data of the replaced object is no longer referenced. Reads that
+	// opened it keep it until they close it.
+	if previous != nil {
+		if old := objectDataFile(previous); old != dataFile {
+			_ = syscall.Unlink(filepath.Join(objPath, old))
+		}
+	} else if unreadable {
+		removeDataFilesExcept(objPath, dataFile)
+	}
+
 	if idx := fs.existingIndex(bucket); idx != nil {
 		idx.set(meta)
 	}
 	return nil
+}
+
+// removeDataFilesExcept removes the data files in an object directory other
+// than keep
+func removeDataFilesExcept(objPath, keep string) {
+	entries, err := os.ReadDir(objPath)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name != keep && (name == "data" || strings.HasPrefix(name, "data.")) {
+			_ = syscall.Unlink(filepath.Join(objPath, name))
+		}
+	}
 }
 
 // DeleteObject removes an object by key
@@ -783,18 +842,25 @@ func (fs *FilesystemStorage) DeleteObject(bucket, key string) error {
 }
 
 // removeObjectDir removes an object directory. An object directory holds
-// only meta.json and data, so it removes those and then the directory: three
-// system calls, where os.RemoveAll first tries to remove the directory as a
-// file and as a directory, and then opens it and reads its entries.
-// meta.json goes first, so the object stops being found before its data
-// is gone. A directory that is gone already counts as removed, and one that
-// still holds anything else is left to os.RemoveAll.
+// only meta.json and the data file it names, so it reads meta.json, removes
+// both, and then the directory, where os.RemoveAll first tries to remove the
+// directory as a file and as a directory, and then opens it and reads its
+// entries. meta.json goes first, so the object stops being found before its
+// data is gone. A directory that is gone already counts as removed, and one
+// that still holds anything else, or whose meta.json cannot be read, is
+// left to os.RemoveAll.
 func removeObjectDir(objPath string) error {
-	_ = syscall.Unlink(filepath.Join(objPath, "meta.json"))
-	_ = syscall.Unlink(filepath.Join(objPath, "data"))
-	err := syscall.Rmdir(objPath)
-	if err == nil || errors.Is(err, syscall.ENOENT) {
-		return nil
+	metaPath := filepath.Join(objPath, "meta.json")
+	meta, err := readObjectMetadata(metaPath)
+	if err == nil {
+		_ = syscall.Unlink(metaPath)
+		_ = syscall.Unlink(filepath.Join(objPath, objectDataFile(meta)))
+	}
+	if err == nil || errors.Is(err, ErrObjectNotFound) {
+		err = syscall.Rmdir(objPath)
+		if err == nil || errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
 	}
 	return os.RemoveAll(objPath)
 }

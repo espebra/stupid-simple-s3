@@ -292,7 +292,7 @@ func TestWriteThroughSymlinkInsideBase(t *testing.T) {
 	if _, err := storage.PutObject(testBucket, "moved", "text/plain", nil, bytes.NewReader([]byte("data"))); err != nil {
 		t.Fatalf("PutObject through a symlink inside the base path: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(target, filepath.Base(objPath), "data")); err != nil {
+	if _, err := os.Stat(filepath.Join(target, filepath.Base(objPath), "meta.json")); err != nil {
 		t.Errorf("object not written through the symlink: %v", err)
 	}
 }

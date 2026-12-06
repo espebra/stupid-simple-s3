@@ -327,7 +327,7 @@ func sha256Checksum(data []byte) string {
 func corruptObjectData(t *testing.T, storagePath string) {
 	t.Helper()
 	err := filepath.WalkDir(storagePath, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || d.Name() != "data" {
+		if err != nil || d.IsDir() || !strings.HasPrefix(d.Name(), "data.") {
 			return err
 		}
 		data, err := os.ReadFile(path)
