@@ -292,7 +292,22 @@ func (fs *FilesystemStorage) CreateBucket(name string) error {
 
 	bucketPath := filepath.Join(fs.basePath, "buckets", name, "objects")
 
-	// Check if bucket already exists
+	// Check if bucket already exists. This is done before taking the
+	// bucket's lock as well, so that creating a bucket that exists does not
+	// wait for the writes in progress in it.
+	if _, err := os.Stat(bucketPath); err == nil {
+		return ErrBucketAlreadyExists
+	}
+
+	// DeleteBucket removes the objects directory and then the rest of the
+	// bucket directory under the bucket's lock. Taking it here makes a
+	// deletion in progress finish before the bucket is created again, so
+	// that it cannot remove the new bucket, and makes only one of several
+	// concurrent creations of the same bucket succeed.
+	bucketLock := fs.bucketLock(name)
+	bucketLock.Lock()
+	defer bucketLock.Unlock()
+
 	if _, err := os.Stat(bucketPath); err == nil {
 		return ErrBucketAlreadyExists
 	}
