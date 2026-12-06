@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -143,31 +144,70 @@ func (fs *FilesystemStorage) UploadPart(uploadID string, partNumber int, body io
 		ETag:           makeETag(sum, 0),
 		Size:           size,
 		ChecksumSHA256: EncodeChecksum(sum),
+		DataFile:       partFilename + "." + tmpID,
 	}
-	partMetaPath := filepath.Join(uploadPath, partFilename+".meta")
-	partMetaTmpPath := partMetaPath + ".tmp." + tmpID
+	partMetaTmpPath := filepath.Join(uploadPath, partFilename+".meta.tmp."+tmpID)
 	if err := writeJSONFile(partMetaTmpPath, partMeta); err != nil {
 		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("writing part metadata: %w", err)
 	}
 
-	// Commit the data and metadata together, so that concurrent uploads of
-	// the same part cannot leave the data of one and the metadata of another
+	if err := fs.commitPart(uploadPath, partFilename, tmpPath, partMetaTmpPath, partMeta); err != nil {
+		return nil, err
+	}
+	return partMeta, nil
+}
+
+// commitPart moves the data and metadata temp files of an uploaded part
+// into place. The data file has a name of its own (partMeta.DataFile), so
+// renaming it does not touch the part being replaced. The rename of the
+// metadata is what replaces it, and only then is the old data file removed.
+// If the metadata cannot be renamed, the new data file is removed and the
+// old part is left as it was, so its ETag and checksum still describe its
+// data.
+//
+// This happens under the part's commit lock, so that concurrent uploads of
+// the same part cannot interleave.
+func (fs *FilesystemStorage) commitPart(uploadPath, partFilename, dataTmpPath, metaTmpPath string, partMeta *s3.PartMetadata) error {
 	commit := fs.commitLock(uploadPath + "/" + partFilename)
 	commit.Lock()
 	defer commit.Unlock()
 
-	if err := rename(tmpPath, partPath); err != nil {
-		_ = os.Remove(tmpPath)
-		_ = os.Remove(partMetaTmpPath)
-		return nil, fmt.Errorf("renaming part file: %w", err)
+	partMetaPath := filepath.Join(uploadPath, partFilename+".meta")
+	var previous s3.PartMetadata
+	previousErr := readJSONFile(partMetaPath, &previous)
+
+	dataFile := partDataFile(partMeta, partFilename)
+	dataPath := filepath.Join(uploadPath, dataFile)
+	if err := rename(dataTmpPath, dataPath); err != nil {
+		_ = os.Remove(dataTmpPath)
+		_ = os.Remove(metaTmpPath)
+		return fmt.Errorf("renaming part file: %w", err)
 	}
-	if err := rename(partMetaTmpPath, partMetaPath); err != nil {
-		_ = os.Remove(partMetaTmpPath)
-		return nil, fmt.Errorf("renaming part metadata: %w", err)
+	if err := rename(metaTmpPath, partMetaPath); err != nil {
+		_ = os.Remove(metaTmpPath)
+		_ = os.Remove(dataPath)
+		return fmt.Errorf("renaming part metadata: %w", err)
 	}
 
-	return partMeta, nil
+	// The data of the replaced part is no longer referenced. If its
+	// metadata could not be read, its data file is not known, and is
+	// removed with the upload directory.
+	if previousErr == nil {
+		if old := partDataFile(&previous, partFilename); old != dataFile {
+			_ = syscall.Unlink(filepath.Join(uploadPath, old))
+		}
+	}
+	return nil
+}
+
+// partDataFile returns the name of the file in the upload directory that
+// holds the data of a part
+func partDataFile(partMeta *s3.PartMetadata, partFilename string) string {
+	if partMeta.DataFile == "" {
+		return partFilename
+	}
+	return partMeta.DataFile
 }
 
 // CompleteMultipartUpload assembles all parts into the final object
@@ -201,12 +241,12 @@ func (fs *FilesystemStorage) CompleteMultipartUpload(uploadID string, parts []s3
 	// the composite checksum
 	var totalSize int64
 	compositeHash := sha256.New()
+	partPaths := make([]string, len(parts))
 
 	for i, part := range parts {
 		// The part number is an int, so the file name cannot contain a path
 		// separator or "..".
 		partFilename := fmt.Sprintf("part.%05d", part.PartNumber)
-		partPath := filepath.Join(uploadPath, partFilename)
 		partMetaPath := filepath.Join(uploadPath, partFilename+".meta")
 
 		var partMeta s3.PartMetadata
@@ -216,6 +256,8 @@ func (fs *FilesystemStorage) CompleteMultipartUpload(uploadID string, parts []s3
 			}
 			return nil, fmt.Errorf("reading part %d metadata: %w", part.PartNumber, err)
 		}
+		partPath := filepath.Join(uploadPath, partDataFile(&partMeta, partFilename))
+		partPaths[i] = partPath
 
 		// Verify actual part file size matches metadata
 		partInfo, err := os.Stat(partPath)
@@ -267,13 +309,8 @@ func (fs *FilesystemStorage) CompleteMultipartUpload(uploadID string, parts []s3
 		return nil, err
 	}
 
-	for _, part := range parts {
-		// The part number is an int, so the file name cannot contain a path
-		// separator or "..".
-		partFilename := fmt.Sprintf("part.%05d", part.PartNumber)
-		partPath := filepath.Join(uploadPath, partFilename)
-
-		partFile, err := open(partPath)
+	for i, part := range parts {
+		partFile, err := open(partPaths[i])
 		if err != nil {
 			_ = outFile.Close()
 			_ = os.Remove(tmpPath)
@@ -431,7 +468,10 @@ func (fs *FilesystemStorage) ListParts(uploadID string) ([]s3.PartMetadata, erro
 		}
 
 		partMeta.PartNumber = partNum
-		if info, err := os.Stat(filepath.Join(uploadPath, strings.TrimSuffix(name, ".meta"))); err == nil {
+		// The metadata file is written when the part's data is complete,
+		// and unlike the data file, it is not removed when the part is
+		// replaced while it is being listed
+		if info, err := entry.Info(); err == nil {
 			partMeta.LastModified = info.ModTime().UTC()
 		}
 		parts = append(parts, partMeta)

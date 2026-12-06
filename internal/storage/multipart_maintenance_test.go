@@ -257,7 +257,7 @@ func TestCompleteMultipartUploadFailureCleanup(t *testing.T) {
 		storage, cleanup := setupTestStorage(t)
 		defer cleanup()
 		uploadID, parts := mmUpload(t, storage, "obj", "first", "second")
-		if err := os.Remove(filepath.Join(storage.uploadDir(uploadID), "part.00002")); err != nil {
+		if err := os.Remove(partDataPath(t, storage, uploadID, 2)); err != nil {
 			t.Fatalf("removing part: %v", err)
 		}
 		if _, err := storage.CompleteMultipartUpload(uploadID, parts); !errors.Is(err, ErrPartNotFound) {
@@ -283,7 +283,7 @@ func TestCompleteMultipartUploadFailureCleanup(t *testing.T) {
 		storage, cleanup := setupTestStorage(t)
 		defer cleanup()
 		uploadID, parts := mmUpload(t, storage, "obj", "first", "second")
-		partPath := filepath.Join(storage.uploadDir(uploadID), "part.00002")
+		partPath := partDataPath(t, storage, uploadID, 2)
 		if err := os.Remove(partPath); err != nil {
 			t.Fatalf("removing part: %v", err)
 		}
@@ -305,7 +305,7 @@ func TestCompleteMultipartUploadFailureCleanup(t *testing.T) {
 		storage, cleanup := setupTestStorage(t)
 		defer cleanup()
 		uploadID, parts := mmUpload(t, storage, "obj", "first", "second")
-		partPath := filepath.Join(storage.uploadDir(uploadID), "part.00002")
+		partPath := partDataPath(t, storage, uploadID, 2)
 		if err := os.Chmod(partPath, 0); err != nil {
 			t.Fatalf("Chmod: %v", err)
 		}
