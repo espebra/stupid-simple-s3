@@ -452,6 +452,58 @@ func TestCreateMultipartUploadPreservesMetadata(t *testing.T) {
 	})
 }
 
+// TestCompleteMultipartUploadTenThousandParts checks that a completion
+// listing 10,000 parts, the most an upload can have, is read in full, in
+// the compact format and in the most verbose format clients send. The last
+// part is out of order, so the completion fails on the order check, which
+// comes before the parts are read, and which it only reaches if the body
+// was accepted and parsed to the end.
+func TestCompleteMultipartUploadTenThousandParts(t *testing.T) {
+	handlers, store, cleanup := setupTestHandlers(t)
+	defer cleanup()
+
+	const key = "many-parts.bin"
+	uploadID := mpNewUpload(t, store, key)
+	etag := `"sha256-` + strings.Repeat("0", 64) + `"`
+	escaped := strings.ReplaceAll(etag, `"`, "&quot;")
+
+	formats := map[string]func(b *strings.Builder, partNumber int){
+		"compact": func(b *strings.Builder, n int) {
+			fmt.Fprintf(b, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", n, etag)
+		},
+		"escaped, with checksums, indented": func(b *strings.Builder, n int) {
+			fmt.Fprintf(b, "  <Part>\n    <ChecksumCRC32>AAAAAA==</ChecksumCRC32>\n    <ChecksumSHA256>%s</ChecksumSHA256>\n    <ETag>%s</ETag>\n    <PartNumber>%d</PartNumber>\n  </Part>\n",
+				strings.Repeat("A", 43)+"=", escaped, n)
+		},
+	}
+	for name, writePart := range formats {
+		t.Run(name, func(t *testing.T) {
+			var b strings.Builder
+			b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+			b.WriteString(`<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` + "\n")
+			for n := 1; n < 10000; n++ {
+				writePart(&b, n)
+			}
+			writePart(&b, 9999)
+			b.WriteString("</CompleteMultipartUpload>\n")
+			if b.Len() <= 1<<20 {
+				t.Fatalf("body is %d bytes, want over 1 MiB, the earlier limit", b.Len())
+			}
+
+			w := httptest.NewRecorder()
+			handlers.CompleteMultipartUpload(w, mpRequest("POST", "test-bucket", key, "uploadId="+uploadID, strings.NewReader(b.String())))
+			assertErrorCode(t, w, http.StatusBadRequest, s3.ErrInvalidPartOrder)
+		})
+	}
+
+	t.Run("body over the limit", func(t *testing.T) {
+		body := mpCompleteXML(1, etag) + strings.Repeat(" ", maxCompleteBodySize)
+		w := httptest.NewRecorder()
+		handlers.CompleteMultipartUpload(w, mpRequest("POST", "test-bucket", key, "uploadId="+uploadID, strings.NewReader(body)))
+		assertErrorCode(t, w, http.StatusBadRequest, s3.ErrMalformedXML)
+	})
+}
+
 func TestCompleteMultipartUploadErrors(t *testing.T) {
 	handlers, store, cleanup := setupTestHandlers(t)
 	defer cleanup()
