@@ -916,6 +916,10 @@ func (h *Handlers) CreateMultipartUpload(w http.ResponseWriter, r *http.Request)
 			s3.WriteErrorResponse(w, s3.ErrInvalidArgument)
 			return
 		}
+		if errors.Is(err, storage.ErrBucketNotFound) {
+			s3.WriteErrorResponse(w, s3.ErrNoSuchBucket)
+			return
+		}
 		slog.Error("failed to create multipart upload", "error", err, "bucket", bucket, "key", key, "request_id", GetRequestID(r))
 		s3.WriteErrorResponse(w, s3.ErrInternalError)
 		return

@@ -1136,6 +1136,93 @@ func TestListObjectsCommonPrefixBeforeStart(t *testing.T) {
 	}
 }
 
+// TestUploadNotCompletedIntoRecreatedBucket checks that a multipart upload
+// created in a bucket that is then deleted and created again is gone: it
+// cannot be completed into the new bucket, and is not listed there
+func TestUploadNotCompletedIntoRecreatedBucket(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	uploadID, err := storage.CreateMultipartUpload(testBucket, "key", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload failed: %v", err)
+	}
+	part, err := storage.UploadPart(uploadID, 1, strings.NewReader("old payload"))
+	if err != nil {
+		t.Fatalf("UploadPart failed: %v", err)
+	}
+
+	if err := storage.DeleteBucket(testBucket); err != nil {
+		t.Fatalf("DeleteBucket failed: %v", err)
+	}
+	if err := storage.CreateBucket(testBucket); err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+
+	if _, err := storage.CompleteMultipartUpload(uploadID, []s3.CompletedPartInput{{PartNumber: 1, ETag: part.ETag}}); !errors.Is(err, ErrUploadNotFound) {
+		t.Errorf("CompleteMultipartUpload err = %v, want ErrUploadNotFound", err)
+	}
+	if exists, _ := storage.ObjectExists(testBucket, "key"); exists {
+		t.Error("the upload was completed into the new bucket")
+	}
+	if _, err := storage.GetMultipartUpload(uploadID); !errors.Is(err, ErrUploadNotFound) {
+		t.Errorf("GetMultipartUpload err = %v, want ErrUploadNotFound", err)
+	}
+	if uploads, err := storage.ListMultipartUploads(testBucket, ""); err != nil || len(uploads) != 0 {
+		t.Errorf("ListMultipartUploads = %v, %v, want no uploads", uploads, err)
+	}
+}
+
+// TestUploadInBucketWithoutID checks that a bucket created before buckets
+// had IDs, and an upload created in it before uploads recorded them, still
+// work together
+func TestUploadInBucketWithoutID(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	if err := os.Remove(filepath.Join(storage.basePath, "buckets", testBucket, bucketIDFile)); err != nil {
+		t.Fatalf("removing bucket ID: %v", err)
+	}
+	uploadID, err := storage.CreateMultipartUpload(testBucket, "key", "text/plain", nil)
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload failed: %v", err)
+	}
+	part, err := storage.UploadPart(uploadID, 1, strings.NewReader("payload"))
+	if err != nil {
+		t.Fatalf("UploadPart failed: %v", err)
+	}
+	// Rewrite the upload's metadata as an older version stored it
+	meta, err := storage.GetMultipartUpload(uploadID)
+	if err != nil {
+		t.Fatalf("GetMultipartUpload failed: %v", err)
+	}
+	if meta.BucketID != "" {
+		t.Errorf("BucketID = %q in a bucket without an ID, want empty", meta.BucketID)
+	}
+	data, _ := json.Marshal(map[string]any{"upload_id": uploadID, "bucket": testBucket, "key": "key", "created": meta.Created})
+	if err := os.WriteFile(filepath.Join(storage.uploadDir(uploadID), "meta.json"), data, 0600); err != nil {
+		t.Fatalf("writing upload metadata: %v", err)
+	}
+
+	if _, err := storage.CompleteMultipartUpload(uploadID, []s3.CompletedPartInput{{PartNumber: 1, ETag: part.ETag}}); err != nil {
+		t.Fatalf("CompleteMultipartUpload failed: %v", err)
+	}
+	if exists, _ := storage.ObjectExists(testBucket, "key"); !exists {
+		t.Error("object does not exist after completion")
+	}
+}
+
+// TestCreateMultipartUploadMissingBucket checks that an upload cannot be
+// created in a bucket that does not exist
+func TestCreateMultipartUploadMissingBucket(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	if _, err := storage.CreateMultipartUpload("no-such-bucket", "key", "text/plain", nil); !errors.Is(err, ErrBucketNotFound) {
+		t.Errorf("err = %v, want ErrBucketNotFound", err)
+	}
+}
+
 func TestUploadDirStaysInMultipartPath(t *testing.T) {
 	storage, cleanup := setupTestStorage(t)
 	defer cleanup()

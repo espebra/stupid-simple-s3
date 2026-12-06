@@ -55,6 +55,21 @@ func (fs *FilesystemStorage) CreateMultipartUpload(bucket, key string, contentTy
 		return "", err
 	}
 
+	// Record the ID of the bucket, under its lock so that the bucket
+	// cannot be deleted and created again in between
+	bucketLock := fs.bucketLock(bucket)
+	bucketLock.RLock()
+	defer bucketLock.RUnlock()
+	if exists, err := fs.BucketExists(bucket); err != nil {
+		return "", err
+	} else if !exists {
+		return "", ErrBucketNotFound
+	}
+	bucketID, err := fs.bucketID(bucket)
+	if err != nil {
+		return "", err
+	}
+
 	uploadID := uuid.New().String()
 	uploadPath := fs.uploadDir(uploadID)
 
@@ -69,6 +84,7 @@ func (fs *FilesystemStorage) CreateMultipartUpload(bucket, key string, contentTy
 		Created:      time.Now().UTC(),
 		ContentType:  contentType,
 		UserMetadata: metadata,
+		BucketID:     bucketID,
 	}
 
 	metaPath := filepath.Join(uploadPath, "meta.json")
@@ -296,10 +312,15 @@ func (fs *FilesystemStorage) CompleteMultipartUpload(uploadID string, parts []s3
 		return nil, keyErr
 	}
 
-	// Keep the bucket from being deleted until the object is committed
+	// Keep the bucket from being deleted until the object is committed, and
+	// check that it is still the bucket the upload was created in, now that
+	// it cannot be deleted and created again before the commit
 	bucketLock := fs.bucketLock(uploadMeta.Bucket)
 	bucketLock.RLock()
 	defer bucketLock.RUnlock()
+	if err := fs.checkUploadBucket(uploadMeta); err != nil {
+		return nil, err
+	}
 
 	// Concatenate all parts. Copying file to file lets the kernel use
 	// copy_file_range, which avoids user-space copies and can share extents
@@ -420,8 +441,26 @@ func (fs *FilesystemStorage) getMultipartUploadInternal(uploadID string) (*s3.Mu
 		}
 		return nil, fmt.Errorf("reading upload metadata: %w", err)
 	}
+	if err := fs.checkUploadBucket(&meta); err != nil {
+		return nil, err
+	}
 
 	return &meta, nil
+}
+
+// checkUploadBucket returns ErrUploadNotFound if the bucket of an upload
+// has been deleted and created again since the upload was created. The
+// upload is then left to CleanupStaleUploads. Only a caller that holds the
+// bucket's lock can rely on the bucket staying the upload's bucket.
+func (fs *FilesystemStorage) checkUploadBucket(meta *s3.MultipartUploadMetadata) error {
+	id, err := fs.bucketID(meta.Bucket)
+	if err != nil {
+		return err
+	}
+	if id != meta.BucketID {
+		return ErrUploadNotFound
+	}
+	return nil
 }
 
 // ListParts returns the parts uploaded for a multipart upload
