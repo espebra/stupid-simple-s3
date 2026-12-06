@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,8 @@ import (
 // FuzzRangeRequest tests GET requests with arbitrary Range headers against
 // objects of several sizes. The handler must answer 206, 400 or 416. A 206
 // must return exactly the bytes its Content-Range names, and a 416 must
-// carry the object size in Content-Range.
+// carry the object size in Content-Range. For a single range of digits, the
+// answer must also be the one that rangeModel gives.
 //
 // Run with: go test -fuzz=FuzzRangeRequest -fuzztime=30s ./internal/api/
 func FuzzRangeRequest(f *testing.F) {
@@ -71,6 +73,16 @@ func FuzzRangeRequest(f *testing.F) {
 			handlers.GetObjectRange(w, req)
 
 			size := int64(len(data))
+			if wantStatus, wantStart, wantEnd, ok := rangeModel(rangeHeader, size); ok {
+				if w.Code != wantStatus {
+					t.Fatalf("%s %q: status %d, want %d", key, rangeHeader, w.Code, wantStatus)
+				}
+				if wantStatus == http.StatusPartialContent {
+					if cr, want := w.Header().Get("Content-Range"), fmt.Sprintf("bytes %d-%d/%d", wantStart, wantEnd, size); cr != want {
+						t.Fatalf("%s %q: Content-Range %q, want %q", key, rangeHeader, cr, want)
+					}
+				}
+			}
 			switch w.Code {
 			case http.StatusPartialContent:
 				var start, end, total int64
@@ -97,6 +109,59 @@ func FuzzRangeRequest(f *testing.F) {
 			}
 		}
 	})
+}
+
+// rangeModel is the reference answer to a Range header of one range of
+// digits, bytes=A-B, bytes=A- or bytes=-N, for an object of size bytes,
+// following RFC 9110: the status, and for 206 the first and last byte. A
+// range with its first byte after its last is answered with 400, as the
+// handler does. ok is false for any other header, and for numbers too large
+// for the handler to take.
+func rangeModel(header string, size int64) (status int, start, end int64, ok bool) {
+	spec, found := strings.CutPrefix(header, "bytes=")
+	if !found {
+		return 0, 0, 0, false
+	}
+	first, last, found := strings.Cut(spec, "-")
+	if !found || (first == "" && last == "") {
+		return 0, 0, 0, false
+	}
+	parse := func(s string) (int64, bool) {
+		if s == "" || len(s) > 18 || strings.Trim(s, "0123456789") != "" {
+			return 0, false
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		return n, err == nil
+	}
+	if first == "" {
+		// The last n bytes. No object has a part of zero bytes.
+		n, valid := parse(last)
+		if !valid {
+			return 0, 0, 0, false
+		}
+		if n == 0 || size == 0 {
+			return http.StatusRequestedRangeNotSatisfiable, 0, 0, true
+		}
+		return http.StatusPartialContent, max(size-n, 0), size - 1, true
+	}
+	start, valid := parse(first)
+	if !valid {
+		return 0, 0, 0, false
+	}
+	end = size - 1
+	if last != "" {
+		if end, valid = parse(last); !valid {
+			return 0, 0, 0, false
+		}
+		if start > end {
+			return http.StatusBadRequest, 0, 0, true
+		}
+		end = min(end, size-1)
+	}
+	if start >= size {
+		return http.StatusRequestedRangeNotSatisfiable, 0, 0, true
+	}
+	return http.StatusPartialContent, start, end, true
 }
 
 // FuzzConditionalHeaders tests the evaluation of If-Match, If-None-Match,

@@ -1543,6 +1543,42 @@ func TestGetObjectRange(t *testing.T) {
 			t.Errorf("Content-Range = %q, want %q", got, want)
 		}
 	})
+
+	// A suffix of zero bytes asks for none of the object. It must not be
+	// read as bytes=0-, which is the whole object.
+	t.Run("range bytes=-0", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/test-bucket/"+key, nil)
+		req.SetPathValue("bucket", "test-bucket")
+		req.SetPathValue("key", key)
+		req.Header.Set("Range", "bytes=-0")
+		w := httptest.NewRecorder()
+
+		handlers.GetObject(w, req)
+
+		if w.Code != http.StatusRequestedRangeNotSatisfiable {
+			t.Errorf("status = %d, want %d", w.Code, http.StatusRequestedRangeNotSatisfiable)
+		}
+		if !strings.Contains(w.Body.String(), "<Code>InvalidRange</Code>") {
+			t.Errorf("body = %q, want an InvalidRange error", w.Body.String())
+		}
+		if got, want := w.Header().Get("Content-Range"), fmt.Sprintf("bytes */%d", len(content)); got != want {
+			t.Errorf("Content-Range = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("range bytes=-0 of a missing key", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/test-bucket/missing", nil)
+		req.SetPathValue("bucket", "test-bucket")
+		req.SetPathValue("key", "missing")
+		req.Header.Set("Range", "bytes=-0")
+		w := httptest.NewRecorder()
+
+		handlers.GetObject(w, req)
+
+		if w.Code != http.StatusNotFound {
+			t.Errorf("status = %d, want %d", w.Code, http.StatusNotFound)
+		}
+	})
 }
 
 func TestParseRangeHeader(t *testing.T) {
@@ -1556,6 +1592,7 @@ func TestParseRangeHeader(t *testing.T) {
 		{"simple range", "bytes=0-99", 0, 99, false},
 		{"open ended", "bytes=100-", 100, -1, false},
 		{"suffix range", "bytes=-50", -50, -1, false},
+		{"zero suffix", "bytes=-0", 0, 0, true},
 		{"invalid prefix", "chars=0-99", 0, 0, true},
 		{"invalid format", "bytes=0", 0, 0, true},
 		{"invalid start", "bytes=abc-99", 0, 0, true},

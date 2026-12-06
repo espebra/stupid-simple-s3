@@ -621,9 +621,12 @@ func (h *Handlers) GetObjectRange(w http.ResponseWriter, r *http.Request) {
 
 	rangeHeader := r.Header.Get("Range")
 
-	// Parse range header: bytes=start-end or bytes=start- or bytes=-suffix
+	// Parse range header: bytes=start-end or bytes=start- or bytes=-suffix.
+	// A range that no object can satisfy is answered with 416 once the
+	// object has been found, as the response gives the object's size.
 	start, end, err := parseRangeHeader(rangeHeader)
-	if err != nil {
+	unsatisfiable := errors.Is(err, errUnsatisfiableRange)
+	if err != nil && !unsatisfiable {
 		s3.WriteErrorResponse(w, s3.ErrInvalidArgument)
 		return
 	}
@@ -653,7 +656,7 @@ func (h *Handlers) GetObjectRange(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Handle suffix range (bytes=-N means last N bytes)
-	if start < 0 {
+	if !unsatisfiable && start < 0 {
 		start = meta.Size + start
 		if start < 0 {
 			start = 0
@@ -667,7 +670,7 @@ func (h *Handlers) GetObjectRange(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate range
-	if start > end || start >= meta.Size {
+	if unsatisfiable || start > end || start >= meta.Size {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
 		s3.WriteErrorResponse(w, s3.ErrInvalidRange)
 		return
@@ -728,6 +731,10 @@ func applyResponseHeaderOverrides(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// errUnsatisfiableRange is returned by parseRangeHeader for a range that no
+// object can satisfy: a suffix of zero bytes, bytes=-0
+var errUnsatisfiableRange = errors.New("unsatisfiable range")
+
 // parseRangeHeader parses a Range header value
 // Returns start, end (-1 means unspecified)
 // Validates that values are within safe bounds to prevent integer overflow
@@ -763,6 +770,11 @@ func parseRangeHeader(rangeHeader string) (start, end int64, err error) {
 		}
 		if end < 0 || end > maxRangeValue {
 			return 0, 0, fmt.Errorf("invalid range: end value out of bounds")
+		}
+		// -0 would be the same as 0-, the whole object, but asks for none
+		// of it
+		if end == 0 {
+			return 0, 0, errUnsatisfiableRange
 		}
 		return -end, -1, nil
 	}
