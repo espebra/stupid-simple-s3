@@ -1092,6 +1092,50 @@ func TestListObjectsPaginationWithCommonPrefixes(t *testing.T) {
 	})
 }
 
+// TestListObjectsCommonPrefixBeforeStart checks that a delimiter listing
+// starting inside, or at, a common prefix does not list that prefix, as in
+// S3, which only lists a common prefix that sorts after the start
+func TestListObjectsCommonPrefixBeforeStart(t *testing.T) {
+	storage, cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	for _, key := range []string{"a/b", "a/z", "b/x", "c"} {
+		put(t, storage, key, "data")
+	}
+
+	for _, tc := range []struct {
+		start string
+		want  []string
+	}{
+		{"", []string{"a/", "b/", "c"}},
+		{"a", []string{"a/", "b/", "c"}},
+		{"a/", []string{"b/", "c"}},
+		{"a/m", []string{"b/", "c"}},
+		{"a/zz", []string{"b/", "c"}},
+		{"b", []string{"b/", "c"}},
+		{"b/x", []string{"c"}},
+	} {
+		for _, v1 := range []bool{false, true} {
+			opts := ListObjectsOptions{Delimiter: "/", StartAfter: tc.start}
+			if v1 {
+				opts = ListObjectsOptions{Delimiter: "/", Marker: tc.start}
+			}
+			result, err := storage.ListObjects(testBucket, opts)
+			if err != nil {
+				t.Fatalf("ListObjects failed: %v", err)
+			}
+			got := slices.Clone(result.CommonPrefixes)
+			for _, obj := range result.Objects {
+				got = append(got, obj.Key)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("listing from %q (v1=%v) = %q, want %q", tc.start, v1, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestUploadDirStaysInMultipartPath(t *testing.T) {
 	storage, cleanup := setupTestStorage(t)
 	defer cleanup()
@@ -2047,7 +2091,9 @@ func TestListObjectsMarker(t *testing.T) {
 		{"dir/x", "", []string{"dir/y", "dirt", "z"}, nil},
 		{"a", "/", []string{"dirt", "z"}, []string{"dir/"}},
 		{"dir/", "/", []string{"dirt", "z"}, nil},
-		{"dir/x", "/", []string{"dirt", "z"}, []string{"dir/"}},
+		// dir/ sorts before the marker, so it is not listed, though dir/y
+		// sorts after it
+		{"dir/x", "/", []string{"dirt", "z"}, nil},
 	} {
 		result, err := storage.ListObjects(testBucket, ListObjectsOptions{Marker: tc.marker, Delimiter: tc.delimiter})
 		if err != nil {
