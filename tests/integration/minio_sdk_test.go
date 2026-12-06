@@ -1080,3 +1080,49 @@ func TestMinioSDK_ListObjectsV1(t *testing.T) {
 		}
 	})
 }
+
+// TestMinioSDK_ListObjectsStartInsideCommonPrefix checks, through the MinIO
+// SDK, that a delimiter listing starting inside or at a common prefix does
+// not list that prefix, with V2 (start-after) and V1, where the SDK sends
+// StartAfter as the marker
+func TestMinioSDK_ListObjectsStartInsideCommonPrefix(t *testing.T) {
+	ts := NewTestServer(t)
+	defer ts.Close()
+
+	client, err := ts.MinioClient()
+	if err != nil {
+		t.Fatalf("failed to create Minio client: %v", err)
+	}
+	ctx := context.Background()
+
+	for _, key := range []string{"a/b", "a/z", "b/x", "c"} {
+		if _, err := client.PutObject(ctx, TestBucket, key, bytes.NewReader([]byte("x")), 1, minio.PutObjectOptions{}); err != nil {
+			t.Fatalf("PutObject failed: %v", err)
+		}
+	}
+
+	for _, tc := range []struct {
+		start string
+		want  []string
+	}{
+		{"a", []string{"a/", "b/", "c"}},
+		{"a/", []string{"b/", "c"}},
+		{"a/m", []string{"b/", "c"}},
+	} {
+		for _, v1 := range []bool{false, true} {
+			var got []string
+			for obj := range client.ListObjects(ctx, TestBucket, minio.ListObjectsOptions{StartAfter: tc.start, UseV1: v1}) {
+				if obj.Err != nil {
+					t.Fatalf("ListObjects: %v", obj.Err)
+				}
+				got = append(got, obj.Key)
+			}
+			// The SDK returns the objects of a page before its common
+			// prefixes
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("ListObjects from %q (v1=%v) = %q, want %q", tc.start, v1, got, tc.want)
+			}
+		}
+	}
+}

@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -261,6 +262,97 @@ func TestListObjects_StartAfter(t *testing.T) {
 	}
 	if len(result.Contents) > 0 && *result.Contents[0].Key != "charlie" {
 		t.Errorf("expected first object to be 'charlie', got %s", *result.Contents[0].Key)
+	}
+}
+
+// TestListObjects_StartInsideCommonPrefix checks, through the AWS SDK, that
+// a delimiter listing starting inside or at a common prefix does not list
+// that prefix, with StartAfter (V2) and with Marker (V1). As in S3, a common
+// prefix is only listed if it sorts after the start of the listing.
+func TestListObjects_StartInsideCommonPrefix(t *testing.T) {
+	ts := NewTestServer(t)
+	defer ts.Close()
+
+	ctx := context.Background()
+	client := ts.AWSClient(ctx)
+	uploadObjects(t, ctx, client, TestBucket, []string{"a/b", "a/z", "b/x", "c"})
+
+	for _, tc := range []struct {
+		start string
+		want  []string
+	}{
+		{"a", []string{"a/", "b/", "c"}},
+		{"a/", []string{"b/", "c"}},
+		{"a/m", []string{"b/", "c"}},
+		{"b/x", []string{"c"}},
+	} {
+		v2, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:     aws.String(TestBucket),
+			Delimiter:  aws.String("/"),
+			StartAfter: aws.String(tc.start),
+		})
+		if err != nil {
+			t.Fatalf("ListObjectsV2 failed: %v", err)
+		}
+		var got []string
+		for _, p := range v2.CommonPrefixes {
+			got = append(got, aws.ToString(p.Prefix))
+		}
+		for _, obj := range v2.Contents {
+			got = append(got, aws.ToString(obj.Key))
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("ListObjectsV2 with StartAfter %q = %q, want %q", tc.start, got, tc.want)
+		}
+
+		v1, err := client.ListObjects(ctx, &s3.ListObjectsInput{
+			Bucket:    aws.String(TestBucket),
+			Delimiter: aws.String("/"),
+			Marker:    aws.String(tc.start),
+		})
+		if err != nil {
+			t.Fatalf("ListObjects failed: %v", err)
+		}
+		got = nil
+		for _, p := range v1.CommonPrefixes {
+			got = append(got, aws.ToString(p.Prefix))
+		}
+		for _, obj := range v1.Contents {
+			got = append(got, aws.ToString(obj.Key))
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("ListObjects with Marker %q = %q, want %q", tc.start, got, tc.want)
+		}
+	}
+
+	// Paging one entry at a time with NextMarker lists each common prefix
+	// once: a page that ends with a prefix is followed by that prefix as
+	// the marker
+	var got []string
+	marker := ""
+	for range 10 {
+		page, err := client.ListObjects(ctx, &s3.ListObjectsInput{
+			Bucket:    aws.String(TestBucket),
+			Delimiter: aws.String("/"),
+			Marker:    aws.String(marker),
+			MaxKeys:   aws.Int32(1),
+		})
+		if err != nil {
+			t.Fatalf("ListObjects failed: %v", err)
+		}
+		for _, p := range page.CommonPrefixes {
+			got = append(got, aws.ToString(p.Prefix))
+		}
+		for _, obj := range page.Contents {
+			got = append(got, aws.ToString(obj.Key))
+		}
+		if !aws.ToBool(page.IsTruncated) {
+			break
+		}
+		marker = aws.ToString(page.NextMarker)
+	}
+	if want := []string{"a/", "b/", "c"}; !slices.Equal(got, want) {
+		t.Errorf("paged ListObjects = %q, want %q", got, want)
 	}
 }
 
