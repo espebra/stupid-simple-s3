@@ -453,31 +453,36 @@ type sdkOperation struct {
 	name, method, uri string
 }
 
-// sdkOperations reads the S3 operations from the request serializers of the
+// sdkOperations reads the S3 operations from the generated schemas of the
 // vendored AWS SDK: the name, the HTTP method and the URI template, such as
-// "/{Key+}?tagging", of each
+// "/{Key+}?tagging", of each. The schemas declare each operation as a shape
+// that refers to its name and to a trait set holding its HTTP binding.
 func sdkOperations(t *testing.T) []sdkOperation {
 	t.Helper()
-	data, err := os.ReadFile("../../vendor/github.com/aws/aws-sdk-go-v2/service/s3/serializers.go")
+	data, err := os.ReadFile("../../vendor/github.com/aws/aws-sdk-go-v2/service/s3/schemas/schemas.go")
 	if err != nil {
-		t.Fatalf("reading the AWS SDK serializers: %v", err)
+		t.Fatalf("reading the AWS SDK schemas: %v", err)
 	}
-	opRe := regexp.MustCompile(`^func \(m \*awsRestxml_serializeOp(\w+)\) HandleSerialize`)
-	uriRe := regexp.MustCompile(`httpbinding\.SplitURI\("([^"]*)"\)`)
-	methodRe := regexp.MustCompile(`request\.Method = "(\w+)"`)
+	nameRe := regexp.MustCompile(`(?m)^var (\w+) = n\("(\w+)"\)$`)
+	httpRe := regexp.MustCompile(`(?m)^var (t\d+) = smithy\.TraitSet\{.*&smithytraits\.HTTP\{Method: "(\w+)",\s*URI:\s*"([^"]*)"`)
+	opRe := regexp.MustCompile(`(?m)^var s\w+ = s\(&(\w+), nil, &(t\d+), kO,`)
 
+	names := map[string]string{}
+	for _, m := range nameRe.FindAllStringSubmatch(string(data), -1) {
+		names[m[1]] = m[2]
+	}
+	bindings := map[string]sdkOperation{}
+	for _, m := range httpRe.FindAllStringSubmatch(string(data), -1) {
+		bindings[m[1]] = sdkOperation{method: m[2], uri: m[3]}
+	}
 	var ops []sdkOperation
-	var op sdkOperation
-	for line := range strings.Lines(string(data)) {
-		if m := opRe.FindStringSubmatch(line); m != nil {
-			op = sdkOperation{name: m[1]}
-		} else if m := uriRe.FindStringSubmatch(line); m != nil && op.name != "" {
-			op.uri = m[1]
-		} else if m := methodRe.FindStringSubmatch(line); m != nil && op.uri != "" {
-			op.method = m[1]
-			ops = append(ops, op)
-			op = sdkOperation{}
+	for _, m := range opRe.FindAllStringSubmatch(string(data), -1) {
+		op, ok := bindings[m[2]]
+		if !ok || names[m[1]] == "" {
+			t.Fatalf("operation shape %s with traits %s: name or HTTP binding not found", m[1], m[2])
 		}
+		op.name = names[m[1]]
+		ops = append(ops, op)
 	}
 	return ops
 }
@@ -498,7 +503,7 @@ func TestSubresourcesCoverSDKOperations(t *testing.T) {
 		names[op.name] = true
 	}
 	if len(ops) < 100 || !names["DeleteObjectTagging"] || !names["PutObject"] {
-		t.Fatalf("found %d operations in the AWS SDK serializers, want over 100 including DeleteObjectTagging and PutObject", len(ops))
+		t.Fatalf("found %d operations in the AWS SDK schemas, want over 100 including DeleteObjectTagging and PutObject", len(ops))
 	}
 
 	checked := 0

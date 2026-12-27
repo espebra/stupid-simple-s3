@@ -663,14 +663,15 @@ func RequireWritePrivilege(next http.Handler) http.Handler {
 // vendored AWS SDK sends is in this list or served.
 var s3Subresources = []string{
 	"abac", "accelerate", "acl", "analytics", "annotation", "attributes",
-	"cors", "delete", "encryption", "intelligent-tiering", "inventory",
-	"legal-hold", "lifecycle", "location", "logging",
-	"metadataAnnotationTable", "metadataConfiguration",
-	"metadataInventoryTable", "metadataJournalTable", "metadataTable",
-	"metrics", "notification", "object-lock", "ownershipControls", "policy",
-	"policyStatus", "publicAccessBlock", "renameObject", "replication",
-	"requestPayment", "restore", "retention", "select", "session", "tagging",
-	"torrent", "uploads", "versioning", "versions", "website",
+	"cors", "default-storage-class", "delete", "encryption",
+	"intelligent-tiering", "inventory", "legal-hold", "lifecycle",
+	"location", "logging", "metadataAnnotationTable",
+	"metadataConfiguration", "metadataInventoryTable",
+	"metadataJournalTable", "metadataTable", "metrics", "notification",
+	"object-lock", "ownershipControls", "part", "policy", "policyStatus",
+	"publicAccessBlock", "renameObject", "replication", "requestPayment",
+	"restore", "retention", "select", "session", "tagging", "torrent",
+	"uploads", "versioning", "versions", "website",
 }
 
 // servedSubresources are the subresources that the handlers serve, by
